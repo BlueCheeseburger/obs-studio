@@ -94,9 +94,7 @@
 }
 
 VolumeControl.volume-inactive,
-VolumeControl.volume-inactive VolumeMeter,
-VolumeControl.volume-subtract-noop,
-VolumeControl.volume-subtract-noop VolumeMeter {
+VolumeControl.volume-inactive VolumeMeter {
     background: var(--grey8);
 }
 
@@ -151,13 +149,6 @@ VolumeControl.volume-inactive .mixer-category {
 
 VolumeControl.volume-preview .mixer-category {
     background: var(--green3);
-    color: var(--text_light);
-}
-
-/* Subtractive audio source: audio removed from Desktop Audio rather than
- * added. Red distinguishes it from the blue additive bar. */
-VolumeControl.volume-subtractive .mixer-category {
-    background: var(--red1);
     color: var(--text_light);
 }
 

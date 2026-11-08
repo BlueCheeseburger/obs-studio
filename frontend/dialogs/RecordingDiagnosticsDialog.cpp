@@ -601,13 +601,9 @@ void RecordingDiagnosticsDialog::RunAudioRoutingCheck()
 				return true;
 			if (!obs_source_audio_active(source) || obs_source_muted(source))
 				return true;
-			/* deliberately stream-only or subtracted sources are not
-			 * mistakes - same carve-outs the start-of-recording
-			 * warning uses */
+			/* deliberately stream-only sources are not mistakes - same
+			 * carve-out the start-of-recording warning uses */
 			if (obs_source_get_output_filter(source) == OBS_SOURCE_OUTPUT_FILTER_STREAM)
-				return true;
-			OBSDataAutoRelease priv = obs_source_get_private_settings(source);
-			if (obs_data_get_bool(priv, "audio_subtract"))
 				return true;
 
 			if ((obs_source_get_audio_mixers(source) & c->recMask) == 0)

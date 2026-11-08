@@ -599,11 +599,8 @@ void VolumeControl::showVolumeControlMenu(QPoint pos)
 	}
 
 	/* Tracks submenu: audio output visibility is which tracks the source
-	 * is on. Subtractive sources keep the Output Visibility menu below,
-	 * which names where the app is subtracted from. */
-	OBSDataAutoRelease menuPriv = obs_source_get_private_settings(source);
-	bool menuSubtractive = obs_data_get_bool(menuPriv, "audio_subtract");
-	if (!menuSubtractive && AudioTracks::IsAdvanced()) {
+	 * is on (the stream sends one track, recordings keep the Rec ones). */
+	if (AudioTracks::IsAdvanced()) {
 		QMenu *tracksMenu = new QMenu("Tracks", popup);
 		uint32_t mixers = obs_source_get_audio_mixers(source);
 		for (const AudioTracks::Column &col : AudioTracks::Columns()) {
@@ -625,115 +622,6 @@ void VolumeControl::showVolumeControlMenu(QPoint pos)
 			});
 		}
 		popup->addMenu(tracksMenu);
-	}
-
-	/* Output Visibility submenu — mirrors the video source panel behavior */
-	if (menuSubtractive || !AudioTracks::IsAdvanced()) {
-		QMenu *outputFilterMenu = new QMenu(QTStr("OutputFilter"), popup);
-		auto curFilter = obs_source_get_output_filter(source);
-
-		auto makeOFAction = [&](const char *key, enum obs_source_output_filter val) {
-			QAction *a = outputFilterMenu->addAction(QTStr(key));
-			a->setCheckable(true);
-			a->setChecked(curFilter == val);
-			OBSSource src = source;
-			connect(a, &QAction::triggered, this, [this, src, val]() {
-				OBSBasic *main = OBSBasic::Get();
-				obs_source_set_output_filter(src, val);
-				main->UpdateAudioOutputFilterRouting();
-				main->SaveProject();
-				processMixerState();
-
-				/* an active recording keeps consuming its old
-				 * track until it restarts */
-				if (main->Active())
-					main->ShowStatusBarMessage(QTStr("OutputFilter.AppliesAfterRestart"));
-			});
-		};
-
-		makeOFAction("OutputFilter.All", OBS_SOURCE_OUTPUT_FILTER_ALL);
-		makeOFAction("OutputFilter.StreamOnly", OBS_SOURCE_OUTPUT_FILTER_STREAM);
-		makeOFAction("OutputFilter.RecordOnly", OBS_SOURCE_OUTPUT_FILTER_RECORD);
-		popup->addMenu(outputFilterMenu);
-	}
-
-	/* Subtract from Desktop Audio — only for Application Audio Capture
-	 * sources. When enabled, the app is removed from Desktop Audio and the
-	 * Output Visibility above selects which output(s) it is subtracted
-	 * from (rather than added to). */
-	{
-		const char *srcId = obs_source_get_unversioned_id(source);
-		bool isProcessAudio = srcId && strcmp(srcId, "wasapi_process_output_capture") == 0;
-		if (isProcessAudio) {
-			OBSDataAutoRelease priv = obs_source_get_private_settings(source);
-			bool subtractive = obs_data_get_bool(priv, "audio_subtract");
-
-			QAction *subAction = new QAction(QTStr("Basic.AudioMixer.Subtract"), popup);
-			subAction->setCheckable(true);
-			subAction->setChecked(subtractive);
-			OBSSource src = source;
-			connect(subAction, &QAction::triggered, this, [this, src](bool checked) {
-				/* Windows can exclude only ONE process tree from a
-				 * Desktop Audio capture, so a second subtractive
-				 * source cannot actually be subtracted. Warn rather
-				 * than silently doing nothing. */
-				if (checked) {
-					struct FindOther {
-						obs_source_t *self;
-						QString name;
-					} fo{src, {}};
-
-					obs_enum_sources(
-						[](void *param, obs_source_t *s) {
-							auto *f = static_cast<FindOther *>(param);
-							if (s == f->self || !f->name.isEmpty())
-								return true;
-							const char *id = obs_source_get_unversioned_id(s);
-							if (!id || strcmp(id, "wasapi_process_output_capture") != 0)
-								return true;
-							OBSDataAutoRelease p = obs_source_get_private_settings(s);
-							if (obs_data_get_bool(p, "audio_subtract"))
-								f->name = QT_UTF8(obs_source_get_name(s));
-							return true;
-						},
-						&fo);
-
-					if (!fo.name.isEmpty()) {
-						QMessageBox box(this);
-						box.setIcon(QMessageBox::Warning);
-						box.setWindowTitle(QTStr("Basic.AudioMixer.Subtract.MultiWarn.Title"));
-						box.setText(QTStr("Basic.AudioMixer.Subtract.MultiWarn.Text")
-								    .arg(fo.name));
-						box.setStandardButtons(QMessageBox::Ok);
-						box.exec();
-					}
-				}
-
-				OBSDataAutoRelease p = obs_source_get_private_settings(src);
-				obs_data_set_bool(p, "audio_subtract", checked);
-
-				/* Subtracting reroutes the source's tracks; remember
-				 * them so turning Subtract off puts them back instead of
-				 * leaving the source on no tracks. */
-				if (checked) {
-					obs_data_set_int(p, "pre_subtract_mixers",
-							 obs_source_get_audio_mixers(src));
-				} else if (obs_data_has_user_value(p, "pre_subtract_mixers")) {
-					obs_source_set_audio_mixers(
-						src, (uint32_t)obs_data_get_int(p, "pre_subtract_mixers"));
-					obs_data_erase(p, "pre_subtract_mixers");
-				}
-
-				OBSBasic *main = OBSBasic::Get();
-				main->UpdateAudioOutputFilterRouting();
-				main->SaveProject();
-				processMixerState();
-
-				if (main->Active())
-					main->ShowStatusBarMessage(QTStr("OutputFilter.AppliesAfterRestart"));
-			});
-			popup->addAction(subAction);
-		}
 	}
 
 	/* Noise Suppression submenu — only on mic sources (ones that have the
@@ -918,35 +806,12 @@ void VolumeControl::onMonitoringChanged(bool enabled)
 
 void VolumeControl::updateCategoryLabel()
 {
-	/* The category bar shows this source's Output Visibility (Both / Stream /
-	 * Recording) and is colored blue for a normal (additive) source or red
-	 * for a subtractive one. For a subtractive source the label names the
-	 * output(s) the audio is removed from; for an additive source, the
-	 * output(s) it is sent to. */
+	/* The category bar shows where this source's audio goes, derived from
+	 * the tracks it is on (Stream + Rec / Stream only / Rec only). */
 	OBSSource source = OBSGetStrongRef(weakSource());
-	bool subtractive = false;
-	enum obs_source_output_filter filter = OBS_SOURCE_OUTPUT_FILTER_ALL;
-	if (source) {
-		OBSDataAutoRelease priv_settings = obs_source_get_private_settings(source);
-		subtractive = obs_data_get_bool(priv_settings, "audio_subtract");
-		filter = obs_source_get_output_filter(source);
-	}
 
 	QString labelText;
-	if (subtractive) {
-		switch (filter) {
-		case OBS_SOURCE_OUTPUT_FILTER_STREAM:
-			labelText = QTStr("Basic.AudioMixer.Vis.Stream");
-			break;
-		case OBS_SOURCE_OUTPUT_FILTER_RECORD:
-			labelText = QTStr("Basic.AudioMixer.Vis.Recording");
-			break;
-		default:
-			labelText = QTStr("Basic.AudioMixer.Vis.Both");
-			break;
-		}
-		categoryLabel->setToolTip(QString());
-	} else if (source) {
+	if (source) {
 		/* Audio output visibility comes from the tracks the source is
 		 * on: the stream sends one track, recordings keep the Rec ones. */
 		uint32_t mixers = obs_source_get_audio_mixers(source);
@@ -973,7 +838,6 @@ void VolumeControl::updateCategoryLabel()
 	idian::Utils::toggleClass(this, "volume-preview", styleInactive && stylePreviewed);
 	idian::Utils::toggleClass(this, "volume-hidden", styleHidden && !stylePinned);
 	idian::Utils::toggleClass(this, "volume-unassigned", styleUnassigned);
-	idian::Utils::toggleClass(this, "volume-subtractive", subtractive);
 
 	categoryLabel->setText(labelText);
 	categoryLabel->setAlignment(Qt::AlignCenter);
@@ -1090,25 +954,8 @@ void VolumeControl::processMixerState()
 	/* Upstream now caches the mute state and monitoring type as members
 	 * (obsMuted / obsMonitoring), kept current by signal handlers, so
 	 * they are no longer re-read here. Only the raw track assignment is
-	 * needed locally - the effective "unassigned" verdict is derived from
-	 * it a few lines below, after the subtractive check. */
-	bool onNoTracks = isSourceUnassigned(source);
-
-	/* A subtractive source deliberately sits on no output track when it is
-	 * subtracted from both outputs; that is intentional, not the accidental
-	 * "unassigned" error state, so don't flag it as unassigned. Its mute
-	 * button is useless in that case (it feeds no output), so hide it. */
-	OBSDataAutoRelease priv = obs_source_get_private_settings(source);
-	bool subtractive = obs_data_get_bool(priv, "audio_subtract");
-	bool unassigned = onNoTracks && !subtractive;
-
-	/* A source subtracted from both outputs feeds no output track — its
-	 * fader/meter are grey the same way an inactive source is, since
-	 * moving them has no effect on anything being streamed or recorded. */
-	bool subtractNoOutput = subtractive && onNoTracks;
-
-	muteButton->setVisible(!subtractNoOutput);
-	idian::Utils::toggleClass(this, "volume-subtract-noop", subtractNoOutput);
+	 * needed locally. */
+	bool unassigned = isSourceUnassigned(source);
 
 	bool isActive = obs_source_active(source) && obs_source_audio_active(source);
 
@@ -1125,8 +972,8 @@ void VolumeControl::processMixerState()
 	bool showAsUnassigned = !obsMuted && unassigned;
 	bool showWarningIcon = showAsUnassigned;
 
-	volumeMeter->setMuted((showAsMuted || showAsUnassigned || subtractNoOutput) && !showAsMonitored);
-	setUseDisabledColors(showAsMuted || !isActive || subtractNoOutput);
+	volumeMeter->setMuted((showAsMuted || showAsUnassigned) && !showAsMonitored);
+	setUseDisabledColors(showAsMuted || !isActive);
 
 	muteButton->setChecked(showAsMuted);
 	monitorButton->setChecked(showAsMonitored);
