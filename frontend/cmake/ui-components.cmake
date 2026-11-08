@@ -22,6 +22,8 @@ target_sources(
     components/ApplicationAudioCaptureToolbar.hpp
     components/AudioCaptureToolbar.cpp
     components/AudioCaptureToolbar.hpp
+    components/AudioTracks.cpp
+    components/AudioTracks.hpp
     components/BalanceSlider.hpp
     components/BrowserToolbar.cpp
     components/BrowserToolbar.hpp

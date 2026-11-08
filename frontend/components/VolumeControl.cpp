@@ -14,6 +14,8 @@
 #include <QMessageBox>
 #include <QObjectCleanupHandler>
 
+#include <components/AudioTracks.hpp>
+
 #include "moc_VolumeControl.cpp"
 
 namespace {
@@ -104,6 +106,9 @@ VolumeControl::VolumeControl(obs_source_t *source, QWidget *parent, bool vertica
 	audioFilterLabel->setAlignment(Qt::AlignCenter);
 	audioFilterLabel->setFixedSize(14, 14);
 	audioFilterLabel->hide();
+
+	trackStrip = new AudioTrackStrip(source, this);
+	connect(AudioTracksNotifier::Get(), &AudioTracksNotifier::changed, this, &VolumeControl::updateCategoryLabel);
 
 	/* Noise suppression toggle — only on microphone sources (any audio
 	 * source whose name contains "mic", e.g. "Mic/Aux"). The themed icon
@@ -380,6 +385,12 @@ void VolumeControl::setLayoutVertical(bool vertical)
 		newLayout->addWidget(meterFrame);
 		newLayout->addItem(controlLayout);
 
+		QHBoxLayout *trackLayout = new QHBoxLayout;
+		trackLayout->setContentsMargins(0, 2, 0, 2);
+		trackLayout->setAlignment(Qt::AlignCenter);
+		trackLayout->addWidget(trackStrip);
+		newLayout->addItem(trackLayout);
+
 		newLayout->setStretch(0, 0);
 		newLayout->setStretch(1, 0);
 		newLayout->setStretch(2, 0);
@@ -444,6 +455,7 @@ void VolumeControl::setLayoutVertical(bool vertical)
 
 		controlLayout->addItem(buttonLayout);
 		controlLayout->addWidget(meterFrame);
+		controlLayout->addWidget(trackStrip, 0, Qt::AlignVCenter);
 
 		newLayout->addItem(textLayout);
 		newLayout->addItem(controlLayout);
@@ -589,8 +601,37 @@ void VolumeControl::showVolumeControlMenu(QPoint pos)
 		popup->addSeparator();
 	}
 
+	/* Tracks submenu: audio output visibility is which tracks the source
+	 * is on. Subtractive sources keep the Output Visibility menu below,
+	 * which names where the app is subtracted from. */
+	OBSDataAutoRelease menuPriv = obs_source_get_private_settings(source);
+	bool menuSubtractive = obs_data_get_bool(menuPriv, "audio_subtract");
+	if (!menuSubtractive && AudioTracks::IsAdvanced()) {
+		QMenu *tracksMenu = new QMenu("Tracks", popup);
+		uint32_t mixers = obs_source_get_audio_mixers(source);
+		for (const AudioTracks::Column &col : AudioTracks::Columns()) {
+			QStringList where;
+			if (col.recorded)
+				where << "Rec";
+			if (col.stream)
+				where << "Live";
+			QAction *a = tracksMenu->addAction(
+				QString("%1   (%2)").arg(AudioTracks::Describe(col.track), where.join(" · ")));
+			a->setCheckable(true);
+			uint32_t bit = 1u << (col.track - 1);
+			a->setChecked((mixers & bit) != 0);
+			OBSSource src = source;
+			connect(a, &QAction::triggered, this, [src, bit](bool checked) {
+				uint32_t m = obs_source_get_audio_mixers(src);
+				obs_source_set_audio_mixers(src, checked ? (m | bit) : (m & ~bit));
+				OBSBasic::Get()->SaveProject();
+			});
+		}
+		popup->addMenu(tracksMenu);
+	}
+
 	/* Output Visibility submenu — mirrors the video source panel behavior */
-	{
+	if (menuSubtractive || !AudioTracks::IsAdvanced()) {
 		QMenu *outputFilterMenu = new QMenu(QTStr("OutputFilter"), popup);
 		auto curFilter = obs_source_get_output_filter(source);
 
@@ -673,6 +714,18 @@ void VolumeControl::showVolumeControlMenu(QPoint pos)
 
 				OBSDataAutoRelease p = obs_source_get_private_settings(src);
 				obs_data_set_bool(p, "audio_subtract", checked);
+
+				/* Subtracting reroutes the source's tracks; remember
+				 * them so turning Subtract off puts them back instead of
+				 * leaving the source on no tracks. */
+				if (checked) {
+					obs_data_set_int(p, "pre_subtract_mixers",
+							 obs_source_get_audio_mixers(src));
+				} else if (obs_data_has_user_value(p, "pre_subtract_mixers")) {
+					obs_source_set_audio_mixers(
+						src, (uint32_t)obs_data_get_int(p, "pre_subtract_mixers"));
+					obs_data_erase(p, "pre_subtract_mixers");
+				}
 
 				OBSBasic *main = OBSBasic::Get();
 				main->UpdateAudioOutputFilterRouting();
@@ -883,16 +936,27 @@ void VolumeControl::updateCategoryLabel()
 	}
 
 	QString labelText;
-	switch (filter) {
-	case OBS_SOURCE_OUTPUT_FILTER_STREAM:
-		labelText = QTStr("Basic.AudioMixer.Vis.Stream");
-		break;
-	case OBS_SOURCE_OUTPUT_FILTER_RECORD:
-		labelText = QTStr("Basic.AudioMixer.Vis.Recording");
-		break;
-	default:
-		labelText = QTStr("Basic.AudioMixer.Vis.Both");
-		break;
+	if (subtractive) {
+		switch (filter) {
+		case OBS_SOURCE_OUTPUT_FILTER_STREAM:
+			labelText = QTStr("Basic.AudioMixer.Vis.Stream");
+			break;
+		case OBS_SOURCE_OUTPUT_FILTER_RECORD:
+			labelText = QTStr("Basic.AudioMixer.Vis.Recording");
+			break;
+		default:
+			labelText = QTStr("Basic.AudioMixer.Vis.Both");
+			break;
+		}
+		categoryLabel->setToolTip(QString());
+	} else if (source) {
+		/* Audio output visibility comes from the tracks the source is
+		 * on: the stream sends one track, recordings keep the Rec ones. */
+		uint32_t mixers = obs_source_get_audio_mixers(source);
+		labelText = AudioTracks::OutputSummary(mixers);
+		if (labelText.isEmpty() && (mixers & ((1u << MAX_AUDIO_MIXES) - 1)) != 0)
+			labelText = "Not output";
+		categoryLabel->setToolTip(AudioTracks::OutputTooltip(mixers));
 	}
 
 	/* Unassigned (on no audio track) is an error state that overrides the
@@ -1054,6 +1118,8 @@ void VolumeControl::processMixerState()
 
 	mixerStatus().set(VolumeControl::MixerStatus::Active, isActive);
 	mixerStatus().set(VolumeControl::MixerStatus::Unassigned, unassigned);
+	if (trackStrip)
+		trackStrip->refresh();
 
 	QSignalBlocker blockMute(muteButton);
 	QSignalBlocker blockMonitor(monitorButton);

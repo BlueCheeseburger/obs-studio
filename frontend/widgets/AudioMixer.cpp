@@ -16,6 +16,7 @@
 ******************************************************************************/
 
 #include "AudioMixer.hpp"
+#include <components/AudioTracks.hpp>
 
 #include <components/MenuCheckBox.hpp>
 #include <dialogs/NameDialog.hpp>
@@ -870,6 +871,20 @@ void AudioMixer::createMixerContextMenu()
 	mixerMenu->addSeparator();
 	mixerMenu->addAction(layoutToggleAction);
 	mixerMenu->addSeparator();
+
+	/* Track layout: names, which tracks recordings keep, which one the
+	 * stream sends. Rebuilt on open so it reflects the current profile. */
+	QMenu *tracksMenu = new QMenu("Audio Tracks", mixerMenu);
+	connect(tracksMenu, &QMenu::aboutToShow, this, [this, tracksMenu]() {
+		tracksMenu->clear();
+		if (AudioTracks::IsAdvanced()) {
+			AudioTracks::PopulateLayoutMenu(tracksMenu, this);
+		} else {
+			QAction *note = tracksMenu->addAction("Multiple tracks need Advanced output mode");
+			note->setEnabled(false);
+		}
+	});
+	mixerMenu->addMenu(tracksMenu);
 	mixerMenu->addAction(openAdvancedProperties);
 
 	optionsButton->setMenu(mixerMenu);
@@ -923,6 +938,16 @@ void AudioMixer::handleFrontendEvent(obs_frontend_event event)
 		updatePreviewSources();
 		updatePreviewHandlers();
 		queueLayoutUpdate();
+		break;
+	case OBS_FRONTEND_EVENT_PROFILE_CHANGED:
+	case OBS_FRONTEND_EVENT_STREAMING_STARTED:
+	case OBS_FRONTEND_EVENT_STREAMING_STOPPED:
+	case OBS_FRONTEND_EVENT_RECORDING_STARTED:
+	case OBS_FRONTEND_EVENT_RECORDING_STOPPED:
+	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED:
+	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED:
+		/* lock state and layout may have changed */
+		AudioTracksNotifier::Get()->notify();
 		break;
 	case OBS_FRONTEND_EVENT_EXIT:
 		obs_frontend_remove_event_callback(AudioMixer::onFrontendEvent, this);

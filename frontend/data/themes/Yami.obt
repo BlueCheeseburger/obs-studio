@@ -1664,6 +1664,36 @@ QSlider::handle:disabled {
     background-color: var(--button_bg_down);
 }
 
+/* Audio track toggles (which tracks a mixer source is on) */
+
+.btn-track {
+    min-width: var(--icon_small);
+    height: var(--icon_small);
+    max-height: var(--icon_small);
+    padding: 0px var(--padding_small);
+    margin: 0px 1px;
+    font-size: var(--font_xsmall);
+    background-color: transparent;
+    border: 1px solid var(--button_border);
+    color: var(--text_disabled);
+}
+
+.btn-track:hover {
+    background-color: var(--button_bg_hover);
+    color: var(--text_muted);
+}
+
+.btn-track:checked {
+    background-color: var(--primary);
+    border-color: var(--primary_lighter);
+    color: var(--text);
+    font-weight: bold;
+}
+
+.btn-track:checked:hover {
+    background-color: var(--primary_light);
+}
+
 /* Mute Button */
 
 .btn-mute {

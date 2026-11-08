@@ -15,6 +15,7 @@ class QBoxLayout;
 class QLabel;
 class VolumeMeter;
 class QMenu;
+class AudioTrackStrip;
 
 class VolumeControl : public QFrame {
 	Q_OBJECT
@@ -86,6 +87,7 @@ private:
 	QPushButton *noiseSupprButton{nullptr};
 	QPushButton *voiceMatchButton{nullptr};
 	QLabel *audioFilterLabel{nullptr};
+	AudioTrackStrip *trackStrip{nullptr};
 
 	OBSFader obs_fader;
 

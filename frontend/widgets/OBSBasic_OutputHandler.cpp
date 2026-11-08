@@ -18,6 +18,7 @@
 ******************************************************************************/
 
 #include "OBSBasic.hpp"
+#include <components/AudioTracks.hpp>
 
 #include <qt-wrappers.hpp>
 
@@ -187,71 +188,105 @@ void OBSBasic::UpdateAudioOutputFilterRouting()
 		     chosen < candidates.size() ? candidates[chosen].name.c_str() : "(none)", ignored.c_str());
 	}
 
-	/* Only audio-capable sources with a stream-only/record-only filter need
-	 * per-output track separation. A filtered video-only source (e.g. a
-	 * record-only Display Capture) must not force the recording off the
-	 * stream track or rewrite the user's own track layout. */
-	bool anyFilter = false;
+	/* Audio reaches each output only through the tracks a source is on
+	 * (the Audio Mixer's track buttons), so a source's video Output
+	 * Visibility no longer rewrites its tracks. The only routing still done
+	 * here is for subtractive sources, whose filter names where the app is
+	 * subtracted from. */
+	const char *mode = config_get_string(activeConfiguration, "Output", "Mode");
+	bool adv = astrcmpi(mode, "Advanced") == 0;
+
+	uint32_t streamTrack = (uint32_t)config_get_int(activeConfiguration, "AdvOut", "TrackIndex");
+	if (streamTrack < 1 || streamTrack > MAX_AUDIO_MIXES)
+		streamTrack = 1;
+	uint32_t streamMask = 1u << (streamTrack - 1);
+	uint32_t recTracks = (uint32_t)config_get_int(activeConfiguration, "AdvOut", "RecTracks");
+	if (recTracks == 0)
+		recTracks = streamMask;
+
+	/* One-time migration: an audio-only source (no picture, so the filter
+	 * did nothing else) that was set stream-only / record-only through the
+	 * old menu gets the equivalent tracks and its filter cleared. */
+	if (adv) {
+		struct MigrateCtx {
+			uint32_t streamMask;
+			uint32_t recMask;
+		} mctx = {streamMask, recTracks};
+		obs_enum_sources(
+			[](void *param, obs_source_t *source) {
+				auto *c = static_cast<MigrateCtx *>(param);
+				uint32_t flags = obs_source_get_output_flags(source);
+				if ((flags & OBS_SOURCE_AUDIO) == 0 || (flags & OBS_SOURCE_VIDEO) != 0 ||
+				    source_is_subtractive_audio(source))
+					return true;
+
+				enum obs_source_output_filter f = obs_source_get_output_filter(source);
+				if (f == OBS_SOURCE_OUTPUT_FILTER_ALL)
+					return true;
+
+				uint32_t mixers = obs_source_get_audio_mixers(source);
+				uint32_t want = mixers;
+				if (f == OBS_SOURCE_OUTPUT_FILTER_STREAM) {
+					want = c->streamMask;
+				} else {
+					want = mixers & ~c->streamMask;
+					if (!want)
+						want = c->recMask & ~c->streamMask;
+				}
+				obs_source_set_audio_mixers(source, want);
+				obs_source_set_output_filter(source, OBS_SOURCE_OUTPUT_FILTER_ALL);
+				blog(LOG_INFO, "Audio tracks: migrated '%s' output filter %d to tracks 0x%X",
+				     obs_source_get_name(source), (int)f, want);
+				return true;
+			},
+			&mctx);
+	}
+
+	if (candidates.empty())
+		return;
+
+	if (!adv) {
+		/* Simple output mode shares one audio track. Subtractive sources
+		 * still work as "subtract from both": Desktop Audio already
+		 * excludes the app, and we mute the app source from the single
+		 * output track so it is not re-added. */
+		obs_enum_sources(
+			[](void *, obs_source_t *source) {
+				if (source_is_subtractive_audio(source) && obs_source_get_audio_mixers(source) != 0) {
+					obs_source_set_audio_mixers(source, 0);
+					blog(LOG_INFO,
+					     "Subtractive audio (Simple mode): '%s' muted from output "
+					     "(subtracted from both)",
+					     obs_source_get_name(source));
+				}
+				return true;
+			},
+			nullptr);
+		return;
+	}
+
+	/* Subtracting from only one output needs the stream and recordings on
+	 * different tracks. Drop just the stream track from the recording
+	 * rather than replacing the user's whole track layout. */
+	bool needsSplit = false;
 	obs_enum_sources(
 		[](void *param, obs_source_t *source) {
-			if ((obs_source_get_output_flags(source) & OBS_SOURCE_AUDIO) != 0 &&
+			if (source_is_subtractive_audio(source) &&
 			    obs_source_get_output_filter(source) != OBS_SOURCE_OUTPUT_FILTER_ALL) {
 				*static_cast<bool *>(param) = true;
 				return false;
 			}
 			return true;
 		},
-		&anyFilter);
-	if (!anyFilter && candidates.empty())
-		return;
+		&needsSplit);
 
-	const char *mode = config_get_string(activeConfiguration, "Output", "Mode");
-	bool adv = astrcmpi(mode, "Advanced") == 0;
-
-	if (!adv) {
-		/* Simple output mode shares one audio track, so per-output
-		 * separation is impossible. Subtractive sources still work as
-		 * "subtract from both": Desktop Audio already excludes the app,
-		 * and we mute the app source from the single output track so it
-		 * is not re-added. */
-		if (!candidates.empty()) {
-			obs_enum_sources(
-				[](void *, obs_source_t *source) {
-					if (source_is_subtractive_audio(source) &&
-					    obs_source_get_audio_mixers(source) != 0) {
-						obs_source_set_audio_mixers(source, 0);
-						blog(LOG_INFO,
-						     "Subtractive audio (Simple mode): '%s' muted from output "
-						     "(subtracted from both)",
-						     obs_source_get_name(source));
-					}
-					return true;
-				},
-				nullptr);
-		}
-		if (anyFilter)
-			blog(LOG_WARNING, "Audio output separation: sources have stream-only/record-only "
-					  "filters, but per-output separation requires Advanced output mode");
-		return;
-	}
-
-	uint32_t streamTrack = (uint32_t)config_get_int(activeConfiguration, "AdvOut", "TrackIndex");
-	if (streamTrack < 1 || streamTrack > MAX_AUDIO_MIXES)
-		streamTrack = 1;
-	uint32_t streamMask = 1u << (streamTrack - 1);
-
-	/* the recording must consume a different track than the stream,
-	 * otherwise per-source separation is impossible */
-	uint32_t recTracks = (uint32_t)config_get_int(activeConfiguration, "AdvOut", "RecTracks");
-	if (recTracks == 0 || (recTracks & streamMask) != 0) {
-		uint32_t recTrack = (streamTrack == 1) ? 2 : 1;
-		recTracks = 1u << (recTrack - 1);
+	if (needsSplit && (recTracks & streamMask) != 0) {
+		uint32_t rest = recTracks & ~streamMask;
+		recTracks = rest ? rest : (1u << ((streamTrack == 1) ? 1 : 0));
 		config_set_int(activeConfiguration, "AdvOut", "RecTracks", recTracks);
 		config_save_safe(activeConfiguration, "tmp", nullptr);
-		blog(LOG_INFO,
-		     "Audio output separation: recording audio moved to track %u "
-		     "(stream uses track %u)",
-		     recTrack, streamTrack);
+		blog(LOG_INFO, "Subtractive audio: recording tracks set to 0x%X so they differ from the stream track %u",
+		     recTracks, streamTrack);
 	}
 
 	struct RouteCtx {
@@ -262,55 +297,31 @@ void OBSBasic::UpdateAudioOutputFilterRouting()
 	obs_enum_sources(
 		[](void *param, obs_source_t *source) {
 			auto *c = static_cast<RouteCtx *>(param);
-
-			if ((obs_source_get_output_flags(source) & OBS_SOURCE_AUDIO) == 0)
+			if (!source_is_subtractive_audio(source))
 				return true;
 
+			/* A subtractive source's output filter names WHERE the app
+			 * is subtracted; its own audio is routed to the complement
+			 * (the outputs where the app should remain). Desktop Audio
+			 * excludes the app on every track, so the app is present
+			 * only where this source re-adds it. */
 			uint32_t mixers = obs_source_get_audio_mixers(source);
 			uint32_t want;
-
-			if (source_is_subtractive_audio(source)) {
-				/* A subtractive source's output filter names WHERE
-				 * the app is subtracted; its own audio is routed
-				 * to the complement (the outputs where the app
-				 * should remain, re-adding it at its natural
-				 * level). Desktop Audio excludes the app on every
-				 * track, so the app is present only where this
-				 * source re-adds it. */
-				switch (obs_source_get_output_filter(source)) {
-				case OBS_SOURCE_OUTPUT_FILTER_STREAM:
-					/* subtracted from stream -> keep on recording */
-					want = c->recMask;
-					break;
-				case OBS_SOURCE_OUTPUT_FILTER_RECORD:
-					/* subtracted from recording -> keep on stream */
-					want = c->streamMask;
-					break;
-				default:
-					/* subtracted from both -> nowhere */
-					want = 0;
-					break;
-				}
-			} else {
-				switch (obs_source_get_output_filter(source)) {
-				case OBS_SOURCE_OUTPUT_FILTER_STREAM:
-					want = c->streamMask;
-					break;
-				case OBS_SOURCE_OUTPUT_FILTER_RECORD:
-					want = c->recMask;
-					break;
-				default:
-					/* unfiltered: make sure it reaches both
-					 * outputs, keeping any extra tracks the
-					 * user assigned */
-					want = mixers | c->streamMask | c->recMask;
-					break;
-				}
+			switch (obs_source_get_output_filter(source)) {
+			case OBS_SOURCE_OUTPUT_FILTER_STREAM:
+				want = c->recMask;
+				break;
+			case OBS_SOURCE_OUTPUT_FILTER_RECORD:
+				want = c->streamMask;
+				break;
+			default:
+				want = 0;
+				break;
 			}
 
 			if (want != mixers) {
 				obs_source_set_audio_mixers(source, want);
-				blog(LOG_INFO, "Audio output separation: '%s' tracks 0x%X -> 0x%X",
+				blog(LOG_INFO, "Subtractive audio: '%s' tracks 0x%X -> 0x%X",
 				     obs_source_get_name(source), mixers, want);
 			}
 			return true;
@@ -346,6 +357,8 @@ void OBSBasic::ResetOutputs()
 	} else {
 		outputHandler->Update();
 	}
+
+	AudioTracksNotifier::Get()->notify();
 }
 
 bool OBSBasic::Active() const
