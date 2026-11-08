@@ -147,6 +147,7 @@ void OBSBasic::ReplayBufferStart()
 
 	replayBufferStopping = false;
 	OnEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED);
+	UpdateTaskbarButtons();
 
 	OnActivate();
 
@@ -224,6 +225,7 @@ void OBSBasic::ReplayBufferStop(int code)
 	}
 
 	OnEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED);
+	UpdateTaskbarButtons();
 
 	OnDeactivate();
 }

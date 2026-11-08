@@ -1137,6 +1137,7 @@ public slots:
 	void ReplayBufferStop(int code);
 
 	bool ReplayBufferActive();
+	void OpenLastSavedVideo();
 
 private slots:
 	/* Replay Buffer action (start/stop) slot */

@@ -546,6 +546,34 @@ static void DrawStopGlyph(QPainter &p, int sz)
 	p.drawRoundedRect(QRectF(inset, inset, sz - inset * 2, sz - inset * 2), sz * 0.1, sz * 0.1);
 }
 
+static void DrawSaveReplayGlyph(QPainter &p, int sz)
+{
+	/* download arrow over a tray line */
+	QPen pen(QColor(0xF0, 0xF0, 0xF0), qMax(1.5, sz * 0.12), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+	p.setPen(pen);
+	p.setBrush(Qt::NoBrush);
+	qreal cx = sz / 2.0;
+	p.drawLine(QPointF(cx, sz * 0.15), QPointF(cx, sz * 0.62));
+	p.drawPolyline(QPolygonF({QPointF(sz * 0.28, sz * 0.42), QPointF(cx, sz * 0.66), QPointF(sz * 0.72, sz * 0.42)}));
+	p.drawLine(QPointF(sz * 0.18, sz * 0.84), QPointF(sz * 0.82, sz * 0.84));
+	p.setPen(Qt::NoPen);
+}
+
+static void DrawOpenLastGlyph(QPainter &p, int sz)
+{
+	/* "open externally": an open box with an arrow leaving its top-right */
+	QPen pen(QColor(0xF0, 0xF0, 0xF0), qMax(1.5, sz * 0.11), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+	p.setPen(pen);
+	p.setBrush(Qt::NoBrush);
+	p.drawPolyline(QPolygonF({QPointF(sz * 0.46, sz * 0.2), QPointF(sz * 0.18, sz * 0.2),
+				  QPointF(sz * 0.18, sz * 0.82), QPointF(sz * 0.8, sz * 0.82),
+				  QPointF(sz * 0.8, sz * 0.54)}));
+	p.drawLine(QPointF(sz * 0.44, sz * 0.56), QPointF(sz * 0.84, sz * 0.16));
+	p.drawPolyline(QPolygonF({QPointF(sz * 0.58, sz * 0.16), QPointF(sz * 0.84, sz * 0.16),
+				  QPointF(sz * 0.84, sz * 0.42)}));
+	p.setPen(Qt::NoPen);
+}
+
 static void SetThumbTip(THUMBBUTTON &btn, const QString &text)
 {
 	btn.dwMask = (THUMBBUTTONMASK)(btn.dwMask | THB_TOOLTIP);
@@ -556,13 +584,15 @@ static void SetThumbTip(THUMBBUTTON &btn, const QString &text)
 static ComPtr<ITaskbarList3> thumbBarList;
 static bool thumbButtonsAdded = false;
 
-void TaskbarButtonsSetState(bool recording, int elapsedSeconds)
+void TaskbarButtonsSetState(bool recording, int elapsedSeconds, bool replayActive)
 {
 	if (!hwnd)
 		return;
 
 	static HICON iconRecord = MakeThumbIcon(DrawRecordGlyph);
 	static HICON iconStop = MakeThumbIcon(DrawStopGlyph);
+	static HICON iconSaveReplay = MakeThumbIcon(DrawSaveReplayGlyph);
+	static HICON iconOpenLast = MakeThumbIcon(DrawOpenLastGlyph);
 
 	if (!thumbBarList) {
 		auto hr = CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER,
@@ -579,7 +609,7 @@ void TaskbarButtonsSetState(bool recording, int elapsedSeconds)
 		}
 	}
 
-	THUMBBUTTON buttons[2] = {};
+	THUMBBUTTON buttons[4] = {};
 
 	/* Start Recording: enabled only while not recording. */
 	buttons[0].dwMask = (THUMBBUTTONMASK)(THB_ICON | THB_FLAGS);
@@ -603,6 +633,20 @@ void TaskbarButtonsSetState(bool recording, int elapsedSeconds)
 	buttons[1].hIcon = iconStop;
 	buttons[1].dwFlags = recording ? THBF_ENABLED : THBF_DISABLED;
 	SetThumbTip(buttons[1], stopTip);
+
+	/* Save Replay: enabled only while the replay buffer is running. */
+	buttons[2].dwMask = (THUMBBUTTONMASK)(THB_ICON | THB_FLAGS);
+	buttons[2].iId = TaskbarThumbSaveReplay;
+	buttons[2].hIcon = iconSaveReplay;
+	buttons[2].dwFlags = replayActive ? THBF_ENABLED : THBF_DISABLED;
+	SetThumbTip(buttons[2], QTStr("Basic.Main.SaveReplay"));
+
+	/* Open the most recently saved recording or replay. */
+	buttons[3].dwMask = (THUMBBUTTONMASK)(THB_ICON | THB_FLAGS);
+	buttons[3].iId = TaskbarThumbOpenLast;
+	buttons[3].hIcon = iconOpenLast;
+	buttons[3].dwFlags = THBF_ENABLED;
+	SetThumbTip(buttons[3], QStringLiteral("Open last saved video"));
 
 	if (!thumbButtonsAdded) {
 		/* ThumbBarAddButtons only succeeds once the taskbar button has

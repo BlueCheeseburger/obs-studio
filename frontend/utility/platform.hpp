@@ -47,11 +47,14 @@ void TaskbarOverlayInit();
 void TaskbarOverlaySetStatus(TaskbarOverlayStatus status);
 
 #ifdef _WIN32
-/* Windows taskbar thumbnail toolbar: Start and Stop recording buttons shown
- * on the taskbar live-preview popup, like media players. */
+/* Windows taskbar thumbnail toolbar shown on the taskbar live-preview popup,
+ * like media players: Start/Stop recording, Save Replay, and Open the last
+ * saved video. */
 enum TaskbarThumbButton {
 	TaskbarThumbRecord = 0xF101,
 	TaskbarThumbStop = 0xF102,
+	TaskbarThumbSaveReplay = 0xF103,
+	TaskbarThumbOpenLast = 0xF104,
 };
 
 /* Registered "TaskbarButtonCreated" message; the native event filter listens
@@ -62,7 +65,7 @@ unsigned int GetTaskbarButtonCreatedMsg();
  * buttons to reflect the current recording state. While recording, pass the
  * elapsed recording time (in seconds) to show it in the Stop button tooltip;
  * pass a negative value to omit it. */
-void TaskbarButtonsSetState(bool recording, int elapsedSeconds = -1);
+void TaskbarButtonsSetState(bool recording, int elapsedSeconds = -1, bool replayActive = false);
 
 /* "Launch OBS at login (elevated)" via a Windows Scheduled Task — the only
  * mechanism that can auto-start an elevated app at logon without a UAC prompt.

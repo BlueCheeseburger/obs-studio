@@ -60,6 +60,12 @@ bool NativeEventFilter::nativeEventFilter(const QByteArray &eventType, void *mes
 				case TaskbarThumbStop:
 					main->TriggerStopButton();
 					return true;
+				case TaskbarThumbSaveReplay:
+					main->ReplayBufferSave();
+					return true;
+				case TaskbarThumbOpenLast:
+					main->OpenLastSavedVideo();
+					return true;
 				}
 			}
 			break;

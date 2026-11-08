@@ -26,6 +26,9 @@
 
 #include <qt-wrappers.hpp>
 
+#include <QDir>
+#include <QUrl>
+
 #include <QDesktopServices>
 #include <QFileInfo>
 #include <QMessageBox>
@@ -437,8 +440,48 @@ void OBSBasic::UpdateTaskbarButtons()
 {
 #ifdef _WIN32
 	bool recording = RecordingActive();
-	TaskbarButtonsSetState(recording, recording ? taskbarElapsedSeconds : -1);
+	TaskbarButtonsSetState(recording, recording ? taskbarElapsedSeconds : -1, ReplayBufferActive());
 #endif
+}
+
+/* Opens the newest recording or replay in the default media player. Scans
+ * the recording folder rather than trusting this session's last paths, so it
+ * also works right after OBS restarts. The file being recorded right now is
+ * skipped since it isn't finished. */
+void OBSBasic::OpenLastSavedVideo()
+{
+	QStringList dirs;
+	if (const char *path = GetCurrentOutputPath())
+		dirs << QT_UTF8(path);
+	if (!lastReplay.empty())
+		dirs << QFileInfo(QT_UTF8(lastReplay.c_str())).absolutePath();
+
+	QString inProgress;
+	if (RecordingActive() && outputHandler)
+		inProgress = QFileInfo(QT_UTF8(outputHandler->lastRecordingPath.c_str())).absoluteFilePath();
+
+	static const QStringList videoExts = {"*.mkv", "*.mp4", "*.mov", "*.flv", "*.ts", "*.m3u8", "*.webm"};
+	QFileInfo newest;
+	for (const QString &d : dirs) {
+		QDir dir(d);
+		if (!dir.exists())
+			continue;
+		for (const QFileInfo &fi : dir.entryInfoList(videoExts, QDir::Files, QDir::Time)) {
+			if (!inProgress.isEmpty() && fi.absoluteFilePath().compare(inProgress, Qt::CaseInsensitive) == 0)
+				continue;
+			if (!newest.exists() || fi.lastModified() > newest.lastModified())
+				newest = fi;
+			break; /* sorted newest first */
+		}
+	}
+
+	if (!newest.exists()) {
+		ShowStatusBarMessage(QStringLiteral("No saved recordings or replays found"));
+		return;
+	}
+
+	blog(LOG_INFO, "Opening last saved video: %s", QT_TO_UTF8(newest.absoluteFilePath()));
+	QDesktopServices::openUrl(QUrl::fromLocalFile(newest.absoluteFilePath()));
 }
 
 void OBSBasic::TriggerRecordButton()
