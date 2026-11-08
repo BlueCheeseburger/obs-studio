@@ -22,9 +22,8 @@ namespace {
 bool isSourceUnassigned(obs_source_t *source)
 {
 	uint32_t mixes = (obs_source_get_audio_mixers(source) & ((1 << MAX_AUDIO_MIXES) - 1));
-	obs_monitoring_type mt = obs_source_get_monitoring_type(source);
 
-	return mixes == 0 && mt != OBS_MONITORING_TYPE_MONITOR_ONLY;
+	return mixes == 0;
 }
 
 void showUnassignedWarning(const char *name)
@@ -58,8 +57,6 @@ VolumeControl::VolumeControl(obs_source_t *source, QWidget *parent, bool vertica
 	  contextMenu(nullptr),
 	  QFrame(parent)
 {
-	utils = std::make_unique<idian::Utils>(this);
-
 	uuid = obs_source_get_uuid(source);
 
 	mainLayout = new QBoxLayout(QBoxLayout::LeftToRight, this);
@@ -69,21 +66,21 @@ VolumeControl::VolumeControl(obs_source_t *source, QWidget *parent, bool vertica
 
 	categoryLabel = new QLabel("Active");
 	categoryLabel->setAlignment(Qt::AlignCenter);
-	utils->addClass(categoryLabel, "mixer-category");
-	utils->addClass(categoryLabel, "text-tiny");
+	idian::Utils::addClass(categoryLabel, "mixer-category");
+	idian::Utils::addClass(categoryLabel, "text-tiny");
 
 	nameButton = new VolumeName(source, this);
 	nameButton->setMaximumWidth(280);
-	utils->addClass(nameButton, "text-small");
-	utils->addClass(nameButton, "mixer-name");
+	idian::Utils::addClass(nameButton, "text-small");
+	idian::Utils::addClass(nameButton, "mixer-name");
 
 	muteButton = new QPushButton(this);
 	muteButton->setCheckable(true);
-	utils->addClass(muteButton, "btn-mute");
+	idian::Utils::addClass(muteButton, "btn-mute");
 
 	monitorButton = new QPushButton(this);
 	monitorButton->setCheckable(true);
-	utils->addClass(monitorButton, "btn-monitor");
+	idian::Utils::addClass(monitorButton, "btn-monitor");
 
 	volumeLabel = new QLabel(this);
 	volumeLabel->setIndent(0);
@@ -96,8 +93,8 @@ VolumeControl::VolumeControl(obs_source_t *source, QWidget *parent, bool vertica
 	sourceName = obs_source_get_name(source);
 	setObjectName(sourceName);
 
-	utils->applyStateStylingEventFilter(muteButton);
-	utils->applyStateStylingEventFilter(monitorButton);
+	idian::Utils::applyStateStylingEventFilter(muteButton);
+	idian::Utils::applyStateStylingEventFilter(monitorButton);
 
 	volumeMeter = new VolumeMeter(this, source);
 
@@ -117,19 +114,19 @@ VolumeControl::VolumeControl(obs_source_t *source, QWidget *parent, bool vertica
 		noiseSupprButton = new QPushButton(this);
 		noiseSupprButton->setCheckable(true);
 		noiseSupprButton->setToolTip(QTStr("Basic.AudioMixer.NoiseSuppress"));
-		utils->addClass(noiseSupprButton, "btn-noise-suppress");
-		utils->applyStateStylingEventFilter(noiseSupprButton);
+		idian::Utils::addClass(noiseSupprButton, "btn-noise-suppress");
+		idian::Utils::applyStateStylingEventFilter(noiseSupprButton);
 
 		/* Voice Level Match — opens the live match visualization */
 		voiceMatchButton = new QPushButton(this);
 		voiceMatchButton->setToolTip(QTStr("Basic.AudioMixer.VoiceMatch"));
-		utils->addClass(voiceMatchButton, "btn-voice-match");
-		utils->applyStateStylingEventFilter(voiceMatchButton);
+		idian::Utils::addClass(voiceMatchButton, "btn-voice-match");
+		idian::Utils::applyStateStylingEventFilter(voiceMatchButton);
 	}
 
 	obsMuted = obs_source_muted(source);
 	bool unassigned = isSourceUnassigned(source);
-	obsMonitoringType = obs_source_get_monitoring_type(source);
+	obsMonitoring = obs_source_get_monitoring_enabled(source);
 
 	volumeMeter->setMuted(obsMuted || unassigned);
 
@@ -141,7 +138,7 @@ VolumeControl::VolumeControl(obs_source_t *source, QWidget *parent, bool vertica
 	obsSignals.reserve(9);
 	obsSignals.emplace_back(obs_source_get_signal_handler(source), "mute", obsVolumeMuted, this);
 	obsSignals.emplace_back(obs_source_get_signal_handler(source), "audio_mixers", obsMixersChanged, this);
-	obsSignals.emplace_back(obs_source_get_signal_handler(source), "audio_monitoring", obsMonitoringChanged, this);
+	obsSignals.emplace_back(obs_source_get_signal_handler(source), "monitor", obsMonitoringChanged, this);
 	obsSignals.emplace_back(obs_source_get_signal_handler(source), "activate", VolumeControl::obsSourceActivated,
 				this);
 	obsSignals.emplace_back(obs_source_get_signal_handler(source), "deactivate",
@@ -288,9 +285,9 @@ void VolumeControl::obsMixersChanged(void *data, calldata_t *)
 void VolumeControl::obsMonitoringChanged(void *data, calldata_t *params)
 {
 	VolumeControl *volControl = static_cast<VolumeControl *>(data);
-	auto type = static_cast<int>(calldata_int(params, "type"));
+	bool enable = calldata_bool(params, "monitor");
 
-	QMetaObject::invokeMethod(volControl, &VolumeControl::onMonitoringChanged, Qt::QueuedConnection, type);
+	QMetaObject::invokeMethod(volControl, &VolumeControl::onMonitoringChanged, Qt::QueuedConnection, enable);
 }
 
 void VolumeControl::obsSourceActivated(void *data, calldata_t *)
@@ -913,9 +910,9 @@ void VolumeControl::onMuteChanged(bool muted)
 	processMixerState();
 }
 
-void VolumeControl::onMonitoringChanged(int type)
+void VolumeControl::onMonitoringChanged(bool enabled)
 {
-	obsMonitoringType = static_cast<obs_monitoring_type>(type);
+	obsMonitoring = enabled;
 	processMixerState();
 }
 
@@ -971,12 +968,12 @@ void VolumeControl::updateCategoryLabel()
 	bool styleUnassigned = mixerStatus().has(VolumeControl::MixerStatus::Unassigned);
 	bool stylePreviewed = mixerStatus().has(VolumeControl::MixerStatus::Preview);
 
-	utils->toggleClass("volume-pinned", stylePinned);
-	utils->toggleClass("volume-inactive", styleInactive);
-	utils->toggleClass("volume-preview", styleInactive && stylePreviewed);
-	utils->toggleClass("volume-hidden", styleHidden && !stylePinned);
-	utils->toggleClass("volume-unassigned", styleUnassigned);
-	utils->toggleClass("volume-subtractive", subtractive);
+	idian::Utils::toggleClass(this, "volume-pinned", stylePinned);
+	idian::Utils::toggleClass(this, "volume-inactive", styleInactive);
+	idian::Utils::toggleClass(this, "volume-preview", styleInactive && stylePreviewed);
+	idian::Utils::toggleClass(this, "volume-hidden", styleHidden && !stylePinned);
+	idian::Utils::toggleClass(this, "volume-unassigned", styleUnassigned);
+	idian::Utils::toggleClass(this, "volume-subtractive", subtractive);
 
 	categoryLabel->setText(labelText);
 	categoryLabel->setAlignment(Qt::AlignCenter);
@@ -1050,27 +1047,26 @@ void VolumeControl::setMuted(bool mute)
 					   std::bind(undo_redo, std::placeholders::_1, mute), uuid, uuid);
 }
 
-void VolumeControl::setMonitoring(obs_monitoring_type type)
+void VolumeControl::setMonitoring(bool enabled)
 {
 	OBSSource source = OBSGetStrongRef(weakSource());
 	if (!source) {
 		return;
 	}
 
-	obs_monitoring_type prevMonitoringType = obs_source_get_monitoring_type(source);
-	obs_source_set_monitoring_type(source, type);
+	bool prevMonitoring = obs_source_get_monitoring_enabled(source);
+	obs_source_set_monitoring_enabled(source, enabled);
 
-	auto undo_redo = [](const std::string &uuid, obs_monitoring_type val) {
+	auto undo_redo = [](const std::string &uuid, bool val) {
 		OBSSourceAutoRelease source = obs_get_source_by_uuid(uuid.c_str());
-		obs_source_set_monitoring_type(source, val);
+		obs_source_set_monitoring_enabled(source, val);
 	};
 
 	QString text = QTStr("Undo.MonitoringType.Change");
 
 	const char *name = obs_source_get_name(source);
-	OBSBasic::Get()->undo_s.add_action(text.arg(name),
-					   std::bind(undo_redo, std::placeholders::_1, prevMonitoringType),
-					   std::bind(undo_redo, std::placeholders::_1, type), uuid, uuid);
+	OBSBasic::Get()->undo_s.add_action(text.arg(name), std::bind(undo_redo, std::placeholders::_1, prevMonitoring),
+					   std::bind(undo_redo, std::placeholders::_1, enabled), uuid, uuid);
 }
 
 void VolumeControl::onSourceActiveChanged(bool active)
@@ -1092,7 +1088,7 @@ void VolumeControl::processMixerState()
 	}
 
 	/* Upstream now caches the mute state and monitoring type as members
-	 * (obsMuted / obsMonitoringType), kept current by signal handlers, so
+	 * (obsMuted / obsMonitoring), kept current by signal handlers, so
 	 * they are no longer re-read here. Only the raw track assignment is
 	 * needed locally - the effective "unassigned" verdict is derived from
 	 * it a few lines below, after the subtractive check. */
@@ -1112,7 +1108,7 @@ void VolumeControl::processMixerState()
 	bool subtractNoOutput = subtractive && onNoTracks;
 
 	muteButton->setVisible(!subtractNoOutput);
-	utils->toggleClass("volume-subtract-noop", subtractNoOutput);
+	idian::Utils::toggleClass(this, "volume-subtract-noop", subtractNoOutput);
 
 	bool isActive = obs_source_active(source) && obs_source_audio_active(source);
 
@@ -1124,10 +1120,10 @@ void VolumeControl::processMixerState()
 	QSignalBlocker blockMute(muteButton);
 	QSignalBlocker blockMonitor(monitorButton);
 
-	bool showAsMuted = obsMuted || obsMonitoringType == OBS_MONITORING_TYPE_MONITOR_ONLY;
-	bool showAsMonitored = obsMonitoringType != OBS_MONITORING_TYPE_NONE;
+	bool showAsMuted = obsMuted;
+	bool showAsMonitored = obsMonitoring;
 	bool showAsUnassigned = !obsMuted && unassigned;
-	bool showWarningIcon = showAsUnassigned || obsMonitoringType == OBS_MONITORING_TYPE_MONITOR_ONLY;
+	bool showWarningIcon = showAsUnassigned;
 
 	volumeMeter->setMuted((showAsMuted || showAsUnassigned || subtractNoOutput) && !showAsMonitored);
 	setUseDisabledColors(showAsMuted || !isActive || subtractNoOutput);
@@ -1158,10 +1154,10 @@ void VolumeControl::processMixerState()
 
 	// Qt doesn't support overriding the QPushButton icon using pseudo state selectors like :checked
 	// in QSS so we set a checked class selector on the button to be used instead.
-	utils->toggleClass(muteButton, "checked", showAsMuted);
-	utils->toggleClass(monitorButton, "checked", showAsMonitored);
+	idian::Utils::toggleClass(muteButton, "checked", showAsMuted);
+	idian::Utils::toggleClass(monitorButton, "checked", showAsMonitored);
 
-	utils->toggleClass(muteButton, "mute-warning", showWarningIcon);
+	idian::Utils::toggleClass(muteButton, "mute-warning", showWarningIcon);
 
 	style()->polish(muteButton);
 	style()->polish(monitorButton);
@@ -1172,18 +1168,11 @@ void VolumeControl::processMixerState()
 void VolumeControl::handleMuteButton(bool mute)
 {
 	setMuted(mute);
-
-	if (!mute && obsMonitoringType == OBS_MONITORING_TYPE_MONITOR_ONLY) {
-		setMonitoring(OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
-	}
 }
 
 void VolumeControl::handleMonitorButton(bool enableMonitoring)
 {
-	obs_monitoring_type newType = (enableMonitoring) ? OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT
-							 : OBS_MONITORING_TYPE_NONE;
-
-	setMonitoring(newType);
+	setMonitoring(enableMonitoring);
 }
 
 void VolumeControl::sliderChanged(int vol)
@@ -1445,7 +1434,7 @@ void VolumeControl::updateNoiseSupprButton()
 	/* Qt can't swap the QPushButton icon via the :checked pseudo-state in
 	 * QSS, so mirror the state into a "checked" class (same approach as the
 	 * mute/monitor buttons) and re-polish to apply the green styling. */
-	utils->toggleClass(noiseSupprButton, "checked", active);
+	idian::Utils::toggleClass(noiseSupprButton, "checked", active);
 	style()->polish(noiseSupprButton);
 }
 

@@ -140,10 +140,11 @@ void LiveThumbnailGrabber::beginAttempt()
 		return;
 	}
 
-	ScreenshotObj *shot = new ScreenshotObj(scene);
-	shot->setSaveToFile(false);
-	shot->setForceSDR(true);
-	shot->setSize(kThumbW, kThumbH);
+	ScreenshotObj::Options options;
+	options.size = QSize(kThumbW, kThumbH);
+	options.outputToFile = false;
+	options.forceSDR = true;
+	ScreenshotObj *shot = new ScreenshotObj(scene, options);
 	connect(shot, &ScreenshotObj::imageReady, this, &LiveThumbnailGrabber::onFrameReady);
 
 	activeShot = shot;
