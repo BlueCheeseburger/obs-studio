@@ -187,7 +187,21 @@ void OBSBasic::UpdateAudioOutputFilterRouting()
 		     chosen < candidates.size() ? candidates[chosen].name.c_str() : "(none)", ignored.c_str());
 	}
 
-	const bool anyFilter = obs_output_filtered_source_count() > 0;
+	/* Only audio-capable sources with a stream-only/record-only filter need
+	 * per-output track separation. A filtered video-only source (e.g. a
+	 * record-only Display Capture) must not force the recording off the
+	 * stream track or rewrite the user's own track layout. */
+	bool anyFilter = false;
+	obs_enum_sources(
+		[](void *param, obs_source_t *source) {
+			if ((obs_source_get_output_flags(source) & OBS_SOURCE_AUDIO) != 0 &&
+			    obs_source_get_output_filter(source) != OBS_SOURCE_OUTPUT_FILTER_ALL) {
+				*static_cast<bool *>(param) = true;
+				return false;
+			}
+			return true;
+		},
+		&anyFilter);
 	if (!anyFilter && candidates.empty())
 		return;
 
