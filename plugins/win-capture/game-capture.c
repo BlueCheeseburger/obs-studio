@@ -38,6 +38,7 @@
 #define SETTING_PREMULTIPLIED_ALPHA  "premultiplied_alpha"
 #define SETTING_LIMIT_FRAMERATE      "limit_framerate"
 #define SETTING_CAPTURE_OVERLAYS     "capture_overlays"
+#define SETTING_FOCUS_ONLY           "only_when_focused"
 #define SETTING_ANTI_CHEAT_HOOK      "anti_cheat_hook"
 #define SETTING_HOOK_RATE            "hook_rate"
 #define SETTING_RGBA10A2_SPACE       "rgb10a2_space"
@@ -67,6 +68,7 @@
 #define TEXT_CAPTURE_CURSOR        obs_module_text("CaptureCursor")
 #define TEXT_LIMIT_FRAMERATE       obs_module_text("GameCapture.LimitFramerate")
 #define TEXT_CAPTURE_OVERLAYS      obs_module_text("GameCapture.CaptureOverlays")
+#define TEXT_FOCUS_ONLY            obs_module_text("GameCapture.OnlyWhenFocused")
 #define TEXT_ANTI_CHEAT_HOOK       obs_module_text("GameCapture.AntiCheatHook")
 #define TEXT_HOOK_RATE             obs_module_text("GameCapture.HookRate")
 #define TEXT_HOOK_RATE_SLOW        obs_module_text("GameCapture.HookRate.Slow")
@@ -108,6 +110,7 @@ struct game_capture_config {
 	bool premultiplied_alpha;
 	bool limit_framerate;
 	bool capture_overlays;
+	bool only_when_focused;
 	bool anticheat_hook;
 	enum hook_rate hook_rate;
 	bool is_10a2_2100pq;
@@ -128,6 +131,17 @@ struct game_capture {
 	uint32_t cy;
 	uint32_t pitch;
 	DWORD process_id;
+	bool hidden_unfocused; /* only_when_focused and the game is in the background */
+
+	/* Reconnecting to a hook left in the game by an earlier OBS session
+	 * can fail forever (the hook answers "stopped" or never answers), and
+	 * a second copy can't be injected. Count those failures per process so
+	 * the user can be told to restart the game. */
+	bool reused_hook;
+	DWORD stuck_pid;
+	int stuck_count;
+	float reused_wait_time;
+	bool stuck_warned;
 	DWORD thread_id;
 	HWND next_window;
 	HWND window;
@@ -442,6 +456,7 @@ static inline void get_config(struct game_capture_config *cfg, obs_data_t *setti
 	cfg->premultiplied_alpha = obs_data_get_bool(settings, SETTING_PREMULTIPLIED_ALPHA);
 	cfg->limit_framerate = obs_data_get_bool(settings, SETTING_LIMIT_FRAMERATE);
 	cfg->capture_overlays = obs_data_get_bool(settings, SETTING_CAPTURE_OVERLAYS);
+	cfg->only_when_focused = obs_data_get_bool(settings, SETTING_FOCUS_ONLY);
 	cfg->anticheat_hook = obs_data_get_bool(settings, SETTING_ANTI_CHEAT_HOOK);
 	cfg->hook_rate = (enum hook_rate)obs_data_get_int(settings, SETTING_HOOK_RATE);
 	cfg->is_10a2_2100pq = strcmp(obs_data_get_string(settings, SETTING_RGBA10A2_SPACE), "2100pq") == 0;
@@ -610,6 +625,7 @@ static void *game_capture_create(obs_data_t *settings, obs_source_t *source)
 
 	signal_handler_t *sh = obs_source_get_signal_handler(source);
 	signal_handler_add(sh, "void unhooked(ptr source)");
+	signal_handler_add(sh, "void hook_stuck(ptr source, string executable)");
 	signal_handler_add(sh, "void hooked(ptr source, string title, string class, string executable)");
 
 	proc_handler_t *ph = obs_source_get_proc_handler(source);
@@ -1043,7 +1059,9 @@ static bool init_hook(struct game_capture *gc)
 	if (!init_pipe(gc)) {
 		return false;
 	}
-	if (!attempt_existing_hook(gc)) {
+	gc->reused_hook = attempt_existing_hook(gc);
+	gc->reused_wait_time = 0.0f;
+	if (!gc->reused_hook) {
 		if (!inject_hook(gc)) {
 			return false;
 		}
@@ -1688,9 +1706,52 @@ static void check_foreground_window(struct game_capture *gc, float seconds)
 	}
 }
 
+/* True when the captured game (any window of its process) is the foreground
+ * window. Used by "only show while focused" so that tabbing out reveals
+ * whatever is below the capture instead of a frozen or fading game. */
+static bool game_window_focused(struct game_capture *gc)
+{
+	HWND fg = GetForegroundWindow();
+	if (!fg || !gc->window)
+		return true;
+	if (fg == gc->window)
+		return true;
+
+	DWORD fg_pid = 0, game_pid = 0;
+	GetWindowThreadProcessId(fg, &fg_pid);
+	GetWindowThreadProcessId(gc->window, &game_pid);
+	return fg_pid != 0 && fg_pid == game_pid;
+}
+
+static void note_reused_hook_failure(struct game_capture *gc)
+{
+	if (gc->process_id != gc->stuck_pid) {
+		gc->stuck_pid = gc->process_id;
+		gc->stuck_count = 0;
+		gc->stuck_warned = false;
+	}
+
+	if (++gc->stuck_count < 3 || gc->stuck_warned)
+		return;
+
+	gc->stuck_warned = true;
+	warn("the hook already in %s keeps failing to reconnect; restart the game "
+	     "to load a fresh hook",
+	     gc->config.executable ? gc->config.executable : "the game");
+
+	signal_handler_t *sh = obs_source_get_signal_handler(gc->source);
+	calldata_t data = {0};
+	calldata_set_ptr(&data, "source", gc->source);
+	calldata_set_string(&data, "executable", gc->config.executable ? gc->config.executable : "");
+	signal_handler_signal(sh, "hook_stuck", &data);
+	calldata_free(&data);
+}
+
 static void game_capture_tick(void *data, float seconds)
 {
 	struct game_capture *gc = data;
+
+	gc->hidden_unfocused = gc->config.only_when_focused && gc->active && !game_window_focused(gc);
 	bool deactivate = os_atomic_set_bool(&gc->deactivate_hook, false);
 	bool activate_now = os_atomic_set_bool(&gc->activate_hook_now, false);
 
@@ -1729,7 +1790,18 @@ static void game_capture_tick(void *data, float seconds)
 
 	if (gc->hook_stop && object_signalled(gc->hook_stop)) {
 		debug("hook stop signal received");
+		if (gc->reused_hook && !gc->capturing)
+			note_reused_hook_failure(gc);
 		stop_capture(gc);
+	}
+
+	/* a reused hook that never answers at all */
+	if (gc->active && gc->reused_hook && !gc->capturing) {
+		gc->reused_wait_time += seconds;
+		if (gc->reused_wait_time > 15.0f) {
+			gc->reused_wait_time = 0.0f;
+			note_reused_hook_failure(gc);
+		}
 	}
 	if (gc->active && deactivate) {
 		stop_capture(gc);
@@ -1766,6 +1838,9 @@ static void game_capture_tick(void *data, float seconds)
 
 		// If capture was successful, send a hooked signal
 		if (gc->capturing) {
+			gc->stuck_count = 0;
+			gc->stuck_warned = false;
+
 			if (gc->config.mode == CAPTURE_MODE_ANY) {
 				ms_get_window_exe(&gc->executable, gc->window);
 				ms_get_window_title(&gc->title, gc->window);
@@ -1872,7 +1947,7 @@ static void game_capture_render(void *data, gs_effect_t *unused)
 	UNUSED_PARAMETER(unused);
 
 	struct game_capture *gc = data;
-	if (!gc->texture || !gc->active)
+	if (!gc->texture || !gc->active || gc->hidden_unfocused)
 		return;
 
 	const bool allow_transparency = gc->config.allow_transparency;
@@ -2267,6 +2342,8 @@ static obs_properties_t *game_capture_properties(void *data)
 	obs_properties_add_bool(ppts, SETTING_ANTI_CHEAT_HOOK, TEXT_ANTI_CHEAT_HOOK);
 
 	obs_properties_add_bool(ppts, SETTING_CAPTURE_OVERLAYS, TEXT_CAPTURE_OVERLAYS);
+
+	obs_properties_add_bool(ppts, SETTING_FOCUS_ONLY, TEXT_FOCUS_ONLY);
 
 	p = obs_properties_add_list(ppts, SETTING_HOOK_RATE, TEXT_HOOK_RATE, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(p, TEXT_HOOK_RATE_SLOW, HOOK_RATE_SLOW);

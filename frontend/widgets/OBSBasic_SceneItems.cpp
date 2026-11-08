@@ -197,9 +197,31 @@ void OBSBasic::RefreshSources(OBSScene scene)
 	SaveProject();
 }
 
+/* Game Capture reports when the hook left inside a game by an earlier OBS
+ * session won't reconnect. OBS can't fix that itself (only one hook can be
+ * loaded), so tell the user without stealing focus from the game. */
+static void GameCaptureHookStuck(void *data, calldata_t *params)
+{
+	obs_source_t *source = (obs_source_t *)calldata_ptr(params, "source");
+	const char *exe = calldata_string(params, "executable");
+	QString name = QT_UTF8(source ? obs_source_get_name(source) : "Game Capture");
+	QString game = QT_UTF8(exe && *exe ? exe : "the game");
+
+	QMetaObject::invokeMethod(static_cast<OBSBasic *>(data), [name, game]() {
+		OBSBasic *main = OBSBasic::Get();
+		QString text = QString("'%1' can't reconnect to %2. Restart the game to fix it.").arg(name, game);
+		main->ShowStatusBarMessage(text);
+		main->SysTrayNotify(text, QSystemTrayIcon::Warning, "Game Capture can't reconnect");
+	});
+}
+
 void OBSBasic::SourceCreated(void *data, calldata_t *params)
 {
 	obs_source_t *source = (obs_source_t *)calldata_ptr(params, "source");
+
+	const char *id = obs_source_get_unversioned_id(source);
+	if (id && strcmp(id, "game_capture") == 0)
+		signal_handler_connect(obs_source_get_signal_handler(source), "hook_stuck", GameCaptureHookStuck, data);
 
 	if (obs_scene_from_source(source) != NULL) {
 		QMetaObject::invokeMethod(static_cast<OBSBasic *>(data), &OBSBasic::AddScene, WaitConnection(), source);
