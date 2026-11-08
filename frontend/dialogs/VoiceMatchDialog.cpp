@@ -4,6 +4,8 @@
 
 #include <qt-wrappers.hpp>
 
+#include <cstring>
+
 #include <QCheckBox>
 #include <QComboBox>
 #include <QLabel>
@@ -284,6 +286,34 @@ VoiceMatchDialog::VoiceMatchDialog(OBSSource source, QWidget *parent)
 	resize(520, 380);
 }
 
+/* Application Audio Capture sources are labelled with the window they
+ * capture (e.g. "Discord · Friends - Discord"), so it's clear which app each
+ * one is even if the source still has its default name. The stored "window"
+ * setting is "title:class:exe" with ':' escaped as "#3A". */
+static QString refDisplayName(obs_source_t *source)
+{
+	QString name = QT_UTF8(obs_source_get_name(source));
+	const char *id = obs_source_get_unversioned_id(source);
+	if (!id || strcmp(id, "wasapi_process_output_capture") != 0)
+		return name;
+
+	OBSDataAutoRelease settings = obs_source_get_settings(source);
+	QString window = QT_UTF8(obs_data_get_string(settings, "window"));
+	QStringList parts = window.split(':');
+	if (parts.size() < 3)
+		return name;
+
+	auto unescape = [](QString str) {
+		return str.replace("#3A", ":").replace("#22", "\"").replace("#23", "#");
+	};
+	QString title = unescape(parts[0]).trimmed();
+	QString exe = unescape(parts[2]).trimmed();
+	QString app = title.isEmpty() ? exe : title;
+	if (app.isEmpty() || app == name)
+		return name;
+	return QStringLiteral("%1  ·  %2").arg(name, app);
+}
+
 /* Fill the combo: "Auto-detect" plus every audio source except the mic
  * itself, preselecting the filter's current configuration. */
 void VoiceMatchDialog::populateRefCombo()
@@ -308,7 +338,7 @@ void VoiceMatchDialog::populateRefCombo()
 			if ((obs_source_get_output_flags(source) & OBS_SOURCE_AUDIO) == 0)
 				return true;
 			QString name = QT_UTF8(obs_source_get_name(source));
-			c->combo->addItem(name, name);
+			c->combo->addItem(refDisplayName(source), name);
 			return true;
 		},
 		&ctx);
@@ -328,7 +358,7 @@ void VoiceMatchDialog::populateRefCombo()
 		int idx = refCombo->findData(manual);
 		if (idx < 0) {
 			/* configured source doesn't exist right now; show it anyway */
-			refCombo->addItem(manual, manual);
+			refCombo->addItem(manual + QStringLiteral("  (not found)"), manual);
 			idx = refCombo->count() - 1;
 		}
 		refCombo->setCurrentIndex(idx);

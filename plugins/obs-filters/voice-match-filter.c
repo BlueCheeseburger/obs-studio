@@ -595,6 +595,8 @@ static void voice_match_stats_proc(void *data, calldata_t *cd)
 	calldata_set_float(cd, "gain_db", vm->cur_gain_db);
 }
 
+static void voice_match_source_renamed(void *data, calldata_t *cd);
+
 static void *voice_match_create(obs_data_t *settings, obs_source_t *filter)
 {
 	struct voice_match_data *vm = bzalloc(sizeof(struct voice_match_data));
@@ -621,12 +623,51 @@ static void *voice_match_create(obs_data_t *settings, obs_source_t *filter)
 	proc_handler_add(ph, "void get_voice_match_stats()", voice_match_stats_proc, vm);
 
 	voice_match_update(vm, settings);
+	signal_handler_connect(obs_get_signal_handler(), "source_rename", voice_match_source_renamed, vm);
 	return vm;
+}
+
+/* Keep the manual reference pointing at the same source when it is renamed
+ * (e.g. "Application Audio Capture (BETA)" -> "Discord"); otherwise the
+ * stored name goes stale and the reference is silently lost. */
+static void voice_match_source_renamed(void *data, calldata_t *cd)
+{
+	struct voice_match_data *vm = data;
+	const char *prev = calldata_string(cd, "prev_name");
+	const char *name = calldata_string(cd, "new_name");
+	if (!prev || !name)
+		return;
+
+	bool changed = false;
+	pthread_mutex_lock(&vm->ref_update_mutex);
+	if (vm->manual_ref && strcmp(vm->manual_ref, prev) == 0) {
+		bfree(vm->manual_ref);
+		vm->manual_ref = bstrdup(name);
+		changed = true;
+	}
+	for (size_t i = 0; i < MAX_REFS; i++) {
+		struct vm_ref *ref = &vm->refs[i];
+		if (ref->name && strcmp(ref->name, prev) == 0) {
+			bfree(ref->name);
+			ref->name = bstrdup(name);
+		}
+	}
+	pthread_mutex_unlock(&vm->ref_update_mutex);
+
+	if (changed) {
+		obs_data_t *settings = obs_source_get_settings(vm->context);
+		obs_data_set_string(settings, S_REF_SOURCE, name);
+		obs_data_release(settings);
+		blog(LOG_INFO, "[voice match: '%s'] reference renamed '%s' -> '%s'",
+		     obs_source_get_name(vm->context), prev, name);
+	}
 }
 
 static void voice_match_destroy(void *data)
 {
 	struct voice_match_data *vm = data;
+
+	signal_handler_disconnect(obs_get_signal_handler(), "source_rename", voice_match_source_renamed, vm);
 
 	pthread_mutex_lock(&vm->ref_update_mutex);
 	for (size_t i = 0; i < MAX_REFS; i++)
