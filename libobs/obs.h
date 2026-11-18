@@ -1036,6 +1036,12 @@ EXPORT video_t *obs_add_cropped_scaled_mix(uint32_t out_width, uint32_t out_heig
 /** Number of sources currently carrying a non-default output filter. */
 EXPORT long obs_output_filtered_source_count(void);
 
+/** Returns the output filter of the mix currently being rendered on this
+ *  thread: 0 for the main mix (all outputs), or OBS_SOURCE_OUTPUT_FILTER_STREAM
+ *  / OBS_SOURCE_OUTPUT_FILTER_RECORD while rendering a dedicated mix. Sources
+ *  can use it in their render callback to look different per output. */
+EXPORT uint32_t obs_get_render_output_filter(void);
+
 /** Removes a view from the main render loop */
 EXPORT void obs_view_remove(obs_view_t *view);
 

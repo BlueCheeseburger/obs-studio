@@ -404,7 +404,6 @@ struct obs_core_video_mix {
 
 extern struct obs_core_video_mix *obs_create_video_mix(struct obs_video_info *ovi);
 extern void obs_free_video_mix(struct obs_core_video_mix *video);
-extern uint32_t obs_get_render_output_filter(void);
 
 struct obs_core_video {
 	graphics_t *graphics;

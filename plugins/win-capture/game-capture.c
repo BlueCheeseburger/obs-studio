@@ -138,6 +138,8 @@ struct game_capture {
 	 * a second copy can't be injected. Count those failures per process so
 	 * the user can be told to restart the game. */
 	bool reused_hook;
+	DWORD injected_pid; /* process this OBS session injected the hook into */
+	uint64_t first_stuck_ns;
 	DWORD stuck_pid;
 	int stuck_count;
 	float reused_wait_time;
@@ -1065,6 +1067,7 @@ static bool init_hook(struct game_capture *gc)
 		if (!inject_hook(gc)) {
 			return false;
 		}
+		gc->injected_pid = gc->process_id;
 	}
 	if (!init_texture_mutexes(gc)) {
 		return false;
@@ -1734,13 +1737,22 @@ static bool game_window_focused(struct game_capture *gc)
 
 static void note_reused_hook_failure(struct game_capture *gc)
 {
+	/* A hook this session injected is fresh; while the game is still
+	 * starting up it reports "stopped" until its swap chain exists. That's
+	 * normal, not a stuck hook left behind by an earlier OBS. */
+	if (gc->process_id == gc->injected_pid)
+		return;
+
+	uint64_t now = os_gettime_ns();
 	if (gc->process_id != gc->stuck_pid) {
 		gc->stuck_pid = gc->process_id;
 		gc->stuck_count = 0;
 		gc->stuck_warned = false;
+		gc->first_stuck_ns = now;
 	}
 
-	if (++gc->stuck_count < 3 || gc->stuck_warned)
+	/* need repeated failures spread over at least 30 s */
+	if (++gc->stuck_count < 3 || gc->stuck_warned || now - gc->first_stuck_ns < 30000000000ULL)
 		return;
 
 	gc->stuck_warned = true;
@@ -1849,6 +1861,7 @@ static void game_capture_tick(void *data, float seconds)
 		if (gc->capturing) {
 			gc->stuck_count = 0;
 			gc->stuck_warned = false;
+			gc->stuck_pid = 0;
 
 			if (gc->config.mode == CAPTURE_MODE_ANY) {
 				ms_get_window_exe(&gc->executable, gc->window);
@@ -1956,7 +1969,14 @@ static void game_capture_render(void *data, gs_effect_t *unused)
 	UNUSED_PARAMETER(unused);
 
 	struct game_capture *gc = data;
-	if (!gc->texture || !gc->active || gc->hidden_unfocused)
+	if (!gc->texture || !gc->active)
+		return;
+
+	/* "Only show while focused" applies to recordings and the preview, not
+	 * the stream: viewers keep seeing the game while the streamer is tabbed
+	 * out instead of a black screen. (Without separate stream/record mixes
+	 * both share one picture, so it applies to both.) */
+	if (gc->hidden_unfocused && obs_get_render_output_filter() != OBS_SOURCE_OUTPUT_FILTER_STREAM)
 		return;
 
 	const bool allow_transparency = gc->config.allow_transparency;
