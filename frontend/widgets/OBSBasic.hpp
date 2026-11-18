@@ -1131,6 +1131,13 @@ signals:
 	 */
 private:
 	bool replayBufferStopping = false;
+
+	/* Watchdogs for when the video encoder freezes (e.g. a GPU hang):
+	 * stopping then never finishes and Save Replay never writes a file,
+	 * with no feedback. Counters tie each timeout to its own request. */
+	uint64_t replaySaveRequests = 0;
+	uint64_t replaySavesDone = 0;
+	void ForceStopIfStuck(bool replay, OBSWeakOutputAutoRelease weak);
 	std::string lastReplay;
 
 public slots:

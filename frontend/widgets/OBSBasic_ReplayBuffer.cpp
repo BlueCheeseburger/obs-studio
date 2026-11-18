@@ -24,6 +24,9 @@
 #include <qt-wrappers.hpp>
 
 #include <QCheckBox>
+#include <QTimer>
+
+#include <memory>
 
 #define REPLAY_BUFFER_START "==== Replay Buffer Start ==========================================="
 #define REPLAY_BUFFER_STOP "==== Replay Buffer Stop ============================================"
@@ -126,6 +129,8 @@ void OBSBasic::StopReplayBuffer()
 
 	if (outputHandler->ReplayBufferActive()) {
 		outputHandler->StopReplayBuffer(replayBufferStopping);
+		if (!replayBufferStopping)
+			ForceStopIfStuck(true, obs_output_get_weak_output(outputHandler->replayBuffer));
 	}
 
 	OnDeactivate();
@@ -169,6 +174,48 @@ void OBSBasic::ReplayBufferSave()
 	proc_handler_t *ph = obs_output_get_proc_handler(outputHandler->replayBuffer);
 	proc_handler_call(ph, "save", &cd);
 	calldata_free(&cd);
+
+	/* The replay is written once new encoded video arrives. If the encoder
+	 * has frozen that never happens, so say so instead of doing nothing. */
+	uint64_t request = ++replaySaveRequests;
+	QTimer::singleShot(8000, this, [this, request]() {
+		if (replaySavesDone >= request)
+			return;
+		blog(LOG_WARNING, "Replay save requested 8 s ago but nothing was written; the encoder may be frozen");
+		QString msg = QStringLiteral("Replay wasn't saved: OBS isn't getting new video from the encoder. "
+					     "Your graphics card may have frozen.");
+		ShowStatusBarMessage(msg);
+		SysTrayNotify(msg, QSystemTrayIcon::Warning, QStringLiteral("Replay not saved"));
+	});
+}
+
+/* Stopping waits for the encoder to hand over its last frames. If the encoder
+ * has frozen it never does, leaving the output "stopping" forever. Force the
+ * stop after a few seconds; the file keeps everything written up to the
+ * freeze. */
+void OBSBasic::ForceStopIfStuck(bool replay, OBSWeakOutputAutoRelease weak)
+{
+	auto shared = std::make_shared<OBSWeakOutputAutoRelease>(std::move(weak));
+	QTimer::singleShot(8000, this, [this, replay, shared]() {
+		OBSOutputAutoRelease output = obs_weak_output_get_output(*shared);
+		if (!output || !obs_output_active(output))
+			return;
+
+		blog(LOG_WARNING, "%s did not stop within 8 s (encoder not responding); forcing it to stop",
+		     replay ? "Replay buffer" : "Recording");
+		obs_output_force_stop(output);
+
+		QString msg = replay ? QStringLiteral("The replay buffer didn't stop normally, so it was force-stopped. "
+						      "The video encoder stopped responding; your graphics card may "
+						      "have frozen.")
+				     : QStringLiteral("The recording didn't stop normally, so it was force-stopped. "
+						      "The file is saved up to the point the video encoder stopped "
+						      "responding; your graphics card may have frozen.");
+		ShowStatusBarMessage(msg);
+		SysTrayNotify(msg, QSystemTrayIcon::Warning,
+			      replay ? QStringLiteral("Replay buffer force-stopped")
+				     : QStringLiteral("Recording force-stopped"));
+	});
 }
 
 void OBSBasic::ReplayBufferSaved()
@@ -186,6 +233,7 @@ void OBSBasic::ReplayBufferSaved()
 	std::string path = calldata_string(&cd, "path");
 	ui->statusbar->ShowReplayBufferSavedMessage(QT_UTF8(path.c_str()));
 	lastReplay = path;
+	replaySavesDone = replaySaveRequests;
 	calldata_free(&cd);
 
 	OnEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED);

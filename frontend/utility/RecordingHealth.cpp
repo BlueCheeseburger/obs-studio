@@ -41,7 +41,8 @@ static constexpr uint32_t kLiveMinFrames = 30;  /* ignore tiny windows */
 static constexpr uint32_t kFreezeSampleW = 160;
 static constexpr uint32_t kFreezeSampleH = 90;
 static constexpr float kFreezeDiffThreshold = 1.5f;    /* mean abs luma diff below this = "unchanged" */
-static constexpr int kFreezeAlertSeconds = 45;         /* sustained frozen picture before considering an alert */
+static constexpr int kFreezeAlertSeconds = 20;         /* sustained frozen picture before considering an alert */
+static constexpr int kStallPolls = 3;                  /* ~6 s with no new video = stalled */
 static constexpr int kAudioRingSeconds = 12;           /* rolling window for audio activity */
 static constexpr float kAudioBlockSeconds = 0.25f;     /* sub-window audio level is bucketed into */
 static constexpr float kAudioNoiseFloorDb = -55.0f;    /* below this, audio is considered silent */
@@ -81,6 +82,9 @@ void RecordingHealthMonitor::recordingStarted(obs_output_t *output)
 	badPolls = 0;
 	liveAlerted = false;
 	maxLiveSkipRatio = 0.0;
+	lastEncodedFrames = obs_output_get_total_frames(output);
+	stallPolls = 0;
+	stallAlerted = false;
 
 	if (!pollTimer) {
 		pollTimer = new QTimer(this);
@@ -171,6 +175,28 @@ void RecordingHealthMonitor::poll()
 	lastSkipped = skipped;
 	lastTotal = total;
 
+	/* Stall: OBS stopped producing frames, or the encoder stopped turning
+	 * them into video. Either way the file just stops growing (or shows a
+	 * still picture) and stopping/saving won't complete. */
+	int encoded = obs_output_get_total_frames(output);
+	int dEncoded = encoded - lastEncodedFrames;
+	lastEncodedFrames = encoded;
+	if (obs_output_paused(output)) {
+		stallPolls = 0;
+	} else if (dTotal < kLiveMinFrames || dEncoded <= 0) {
+		stallPolls++;
+		if (stallPolls >= kStallPolls && !stallAlerted) {
+			stallAlerted = true;
+			blog(LOG_WARNING,
+			     "[recording health] live: recording stalled - %u new frames rendered, %d encoded in "
+			     "the last %d s",
+			     dTotal, dEncoded, kPollMs / 1000);
+			emit healthAlert(QTStr("Basic.RecordingHealth.StallAlert"));
+		}
+	} else {
+		stallPolls = 0;
+	}
+
 	if (dTotal < kLiveMinFrames)
 		return;
 
@@ -244,7 +270,7 @@ void RecordingHealthMonitor::poll()
 	     "[recording health] live: picture has not visibly changed for %d s while audio "
 	     "shows activity (mean %.1f dB, variation %.1f dB) - possible capture/encoder issue",
 	     frozen, mean, stddev);
-	emit healthAlertSilent(QTStr("Basic.RecordingHealth.LiveFreezeAlert").arg(frozen));
+	emit healthAlert(QTStr("Basic.RecordingHealth.LiveFreezeAlert").arg(frozen));
 }
 
 void RecordingHealthMonitor::RawVideoFrame(void *param, struct video_data *frame)

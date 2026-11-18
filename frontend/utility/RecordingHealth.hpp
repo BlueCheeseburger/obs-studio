@@ -98,6 +98,13 @@ private:
 	int badPolls = 0;
 	bool liveAlerted = false;
 
+	/* stall watchdog: no new video reaching or leaving the encoder (e.g.
+	 * the GPU hung). Unlike skipping, a total stall produces no frames to
+	 * measure, so it is tracked separately. */
+	int lastEncodedFrames = 0;
+	int stallPolls = 0;
+	bool stallAlerted = false;
+
 	/* highest 2 s-window skip ratio observed anywhere in the current (or
 	 * just-finished) recording; corroborates the file probe's content
 	 * collapse check so static footage doesn't get flagged as a fault */
