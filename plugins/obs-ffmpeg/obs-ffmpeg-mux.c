@@ -928,6 +928,11 @@ static void save_replay_proc(void *data, calldata_t *cd)
 		}
 
 		stream->save_ts = os_gettime_ns() / 1000LL;
+		/* The save happens once a packet from after this moment arrives;
+		 * log how far behind real time the encoder output currently is. */
+		int64_t last = stream->last_sys_dts_usec;
+		info("Replay save requested; newest encoded packet is %.1f s behind real time",
+		     last ? (double)(stream->save_ts - last) / 1000000.0 : -1.0);
 	}
 }
 
@@ -1220,6 +1225,7 @@ static void replay_buffer_data(void *data, struct encoder_packet *packet)
 	stream->cur_size += pkt.size;
 
 	deque_push_back(&stream->packets, packet, sizeof(*packet));
+	stream->last_sys_dts_usec = packet->sys_dts_usec;
 
 	if (packet->type == OBS_ENCODER_VIDEO && packet->keyframe)
 		stream->keyframes++;
@@ -1227,6 +1233,9 @@ static void replay_buffer_data(void *data, struct encoder_packet *packet)
 	if (stream->save_ts && packet->sys_dts_usec >= stream->save_ts) {
 		if (os_atomic_load_bool(&stream->muxing))
 			return;
+
+		int64_t now = os_gettime_ns() / 1000LL;
+		info("Replay save starting %.1f s after it was requested", (double)(now - stream->save_ts) / 1000000.0);
 
 		if (stream->mux_thread_joinable) {
 			pthread_join(stream->mux_thread, NULL);

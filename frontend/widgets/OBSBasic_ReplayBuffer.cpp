@@ -168,6 +168,14 @@ void OBSBasic::ReplayBufferSave()
 		return;
 	}
 
+	/* A save is written once the encoder delivers video from after the
+	 * moment Save was pressed. Pressing again while one is pending would
+	 * move that moment later and delay the save further, so ignore it. */
+	if (replaySavesDone < replaySaveRequests) {
+		ShowStatusBarMessage(QStringLiteral("Already saving the replay..."));
+		return;
+	}
+
 	OnEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVING);
 
 	calldata_t cd = {0};
@@ -175,15 +183,23 @@ void OBSBasic::ReplayBufferSave()
 	proc_handler_call(ph, "save", &cd);
 	calldata_free(&cd);
 
-	/* The replay is written once new encoded video arrives. If the encoder
-	 * has frozen that never happens, so say so instead of doing nothing. */
 	uint64_t request = ++replaySaveRequests;
-	QTimer::singleShot(8000, this, [this, request]() {
+
+	QTimer::singleShot(10000, this, [this, request]() {
 		if (replaySavesDone >= request)
 			return;
-		blog(LOG_WARNING, "Replay save requested 8 s ago but nothing was written; the encoder may be frozen");
-		QString msg = QStringLiteral("Replay wasn't saved: OBS isn't getting new video from the encoder. "
-					     "Your graphics card may have frozen.");
+		blog(LOG_WARNING, "Replay save still pending after 10 s: the encoder is running behind real time");
+		ShowStatusBarMessage(QStringLiteral("Still saving the replay: the video encoder is running behind, "
+						    "so this can take a little while."));
+	});
+
+	QTimer::singleShot(90000, this, [this, request]() {
+		if (replaySavesDone >= request)
+			return;
+		replaySavesDone = request; /* let the next press try again */
+		blog(LOG_WARNING, "Replay save gave up after 90 s with nothing written");
+		QString msg = QStringLiteral("Replay wasn't saved after 90 seconds: the video encoder stopped "
+					     "delivering new video. Try stopping and restarting the replay buffer.");
 		ShowStatusBarMessage(msg);
 		SysTrayNotify(msg, QSystemTrayIcon::Warning, QStringLiteral("Replay not saved"));
 	});
@@ -273,6 +289,9 @@ void OBSBasic::ReplayBufferStop(int code)
 	} else if (code != OBS_OUTPUT_SUCCESS && !isVisible()) {
 		SysTrayNotify(QTStr("Output.RecordError.Msg"), QSystemTrayIcon::Warning);
 	}
+
+	/* a save can't complete once the buffer has stopped */
+	replaySavesDone = replaySaveRequests;
 
 	OnEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED);
 	UpdateTaskbarButtons();

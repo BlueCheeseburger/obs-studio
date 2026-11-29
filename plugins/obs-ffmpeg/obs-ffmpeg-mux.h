@@ -33,6 +33,7 @@ struct ffmpeg_muxer {
 
 	/* replay buffer */
 	int64_t save_ts;
+	int64_t last_sys_dts_usec; /* newest packet, for replay save diagnostics */
 	int keyframes;
 	obs_hotkey_id hotkey;
 	volatile bool muxing;
