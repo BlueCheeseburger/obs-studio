@@ -82,6 +82,7 @@ void RecordingHealthMonitor::recordingStarted(obs_output_t *output)
 	badPolls = 0;
 	liveAlerted = false;
 	maxLiveSkipRatio = 0.0;
+	pollsSinceSkip = 1000000;
 	lastEncodedFrames = obs_output_get_total_frames(output);
 	stallPolls = 0;
 	stallAlerted = false;
@@ -203,6 +204,10 @@ void RecordingHealthMonitor::poll()
 	double ratio = (double)dSkipped / (double)dTotal;
 	if (ratio > maxLiveSkipRatio)
 		maxLiveSkipRatio = ratio;
+	if (ratio > kCollapseCorroborationRatio)
+		pollsSinceSkip = 0;
+	else if (pollsSinceSkip < 1000000)
+		pollsSinceSkip++;
 
 	if (ratio > kLiveSkipRatio) {
 		badPolls++;
@@ -236,7 +241,11 @@ void RecordingHealthMonitor::poll()
 	if (frozen < kFreezeAlertSeconds || alreadyAlerted)
 		return;
 
-	if (maxLiveSkipRatio <= kCollapseCorroborationRatio)
+	/* Require encoder trouble within the last ~2 minutes, not just at some
+	 * point in the recording: over a many-hour session some skipping is
+	 * almost certain, which would let a static menu with voice chat
+	 * playing trigger the alert. */
+	if (pollsSinceSkip * kPollMs > 120000)
 		return;
 
 	audioMutex.lock();

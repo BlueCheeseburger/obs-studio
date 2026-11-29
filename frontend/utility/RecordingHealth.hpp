@@ -110,6 +110,10 @@ private:
 	 * collapse check so static footage doesn't get flagged as a fault */
 	double maxLiveSkipRatio = 0.0;
 
+	/* polls since the encoder last skipped noticeably; a frozen picture
+	 * only counts as a fault if that happened recently */
+	int pollsSinceSkip = 1000000;
+
 	/* --- live freeze watchdog: raw video side (video thread) --- */
 	bool rawVideoTapActive = false;
 	/* video_t the raw tap is currently attached to (the record mix, not the

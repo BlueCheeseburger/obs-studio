@@ -169,7 +169,7 @@ void OBSBasic::StopRecording()
 	if (outputHandler->RecordingActive()) {
 		outputHandler->StopRecording(recordingStopping);
 		if (!recordingStopping)
-			ForceStopIfStuck(false, obs_output_get_weak_output(outputHandler->fileOutput));
+			WatchStopping(false, obs_output_get_weak_output(outputHandler->fileOutput));
 	}
 
 	/* Only tears the replay buffer down alongside the recording when the

@@ -1137,7 +1137,7 @@ private:
 	 * with no feedback. Counters tie each timeout to its own request. */
 	uint64_t replaySaveRequests = 0;
 	uint64_t replaySavesDone = 0;
-	void ForceStopIfStuck(bool replay, OBSWeakOutputAutoRelease weak);
+	void WatchStopping(bool replay, OBSWeakOutputAutoRelease weak);
 	std::string lastReplay;
 
 public slots:
