@@ -60,6 +60,7 @@ class OBSBasicProperties;
 class OBSBasicSourceSelect;
 class OBSBasicTransform;
 class LiveThumbnailGrabber;
+class RecordingFocusLog;
 class RecordingHealthMonitor;
 class OBSLogViewer;
 class OBSMissingFiles;
@@ -1046,6 +1047,8 @@ private:
 
 	/* Low-framerate detection (live skip counters + finished-file probe) */
 	RecordingHealthMonitor *recordingHealth = nullptr;
+	/* shared_ptr: deletable here without the full type */
+	std::shared_ptr<RecordingFocusLog> recordingFocusLog;
 	QPointer<QTimer> trayFlashTimer;
 	bool trayFlashOn = false;
 

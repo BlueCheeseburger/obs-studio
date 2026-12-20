@@ -1,0 +1,82 @@
+/******************************************************************************
+    Logs foreground-window changes ("tab-outs") during a recording to
+    "<video name>.tabouts.tsv" next to the video, timed on the video's own
+    timeline. One log per file when the recording splits.
+
+    Watches from outside only: it asks Windows which window is in front
+    (nothing is loaded into other processes) and looks up the process name
+    with limited query rights. Window titles are never read.
+******************************************************************************/
+
+#pragma once
+
+#include <obs.hpp>
+
+#include "FocusTimeline.hpp"
+
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+
+class RecordingFocusLog {
+public:
+	RecordingFocusLog() = default;
+	~RecordingFocusLog() { stop(); }
+
+	RecordingFocusLog(const RecordingFocusLog &) = delete;
+	RecordingFocusLog &operator=(const RecordingFocusLog &) = delete;
+
+	/* output: the file output, already started */
+	void start(obs_output_t *output);
+	/* Safe to call when not running. Must run before the output goes away. */
+	void stop();
+
+	static std::string LogPathForVideo(const std::string &videoPath);
+
+#ifdef _WIN32
+private:
+	OBSWeakOutputAutoRelease weakOutput;
+	OBSSignal fileChangedSignal;
+
+	struct WindowChange {
+		void *window;
+		/* taken right away: the window may be gone by the lookup */
+		unsigned long pid;
+		void *monitor;
+		uint64_t ns;
+		bool paused;
+	};
+
+	/* Notes when changes happen and nothing else, so that a slow lookup
+	 * or disk write can't make the next one look later than it was. */
+	std::thread watcher;
+	void *stopEvent = nullptr;
+	void *lastWindow = nullptr; /* watcher thread only */
+	unsigned long lastWindowPid = 0;
+
+	/* Looks up names and writes the file. */
+	std::thread worker;
+	std::condition_variable wake;
+	std::map<std::string, std::string> appNames; /* worker thread only */
+	std::map<std::string, std::string> monitorNames;
+
+	std::mutex mutex; /* guards everything below */
+	std::deque<WindowChange> changes;
+	std::unique_ptr<FocusTimeline> timeline;
+	bool quit = false;
+
+	void watch(void *readyEvent);
+	void work(std::string videoPath);
+	void checkWindow(void *window, uint64_t ns);
+	FocusTarget describe(const WindowChange &change);
+	static void writeFiles(const std::vector<FocusTimeline::Output> &outputs);
+
+	static void PacketCallback(obs_output_t *output, struct encoder_packet *pkt,
+				   struct encoder_packet_time *pktTime, void *param);
+	static void FileChanged(void *param, calldata_t *params);
+#endif
+};

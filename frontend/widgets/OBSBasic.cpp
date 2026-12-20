@@ -43,6 +43,7 @@
 #include <settings/OBSBasicSettings.hpp>
 #include <utility/LiveThumbnailGrabber.hpp>
 #include <utility/QuickTransition.hpp>
+#include <utility/RecordingFocusLog.hpp>
 #include <utility/RecordingHealth.hpp>
 #include <utility/SceneRenameDelegate.hpp>
 #include <utility/ScreenshotObj.hpp>
@@ -1386,6 +1387,8 @@ void OBSBasic::applicationShutdown() noexcept
 	 * late call is a no-op. */
 	if (recordingHealth)
 		recordingHealth->recordingStopped();
+	if (recordingFocusLog)
+		recordingFocusLog->stop();
 
 	service = nullptr;
 	/* Release secondary multi-stream outputs before the primary output
@@ -2031,6 +2034,8 @@ void OBSBasic::SessionEndShutdown()
 		 * detached. */
 		if (recordingHealth)
 			recordingHealth->recordingStopped();
+		if (recordingFocusLog)
+			recordingFocusLog->stop();
 	}
 
 	closeWindow();

@@ -32,6 +32,9 @@ target_sources(
     utility/MultitrackVideoOutput.cpp
     utility/MultitrackVideoOutput.hpp
     utility/NativeEventFilter.hpp
+    utility/FocusTimeline.hpp
+    utility/RecordingFocusLog.cpp
+    utility/RecordingFocusLog.hpp
     utility/RecordingHealth.cpp
     utility/RecordingHealth.hpp
     utility/OBSCanvas.cpp

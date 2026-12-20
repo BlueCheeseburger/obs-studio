@@ -21,6 +21,7 @@
 
 #include <components/UIValidation.hpp>
 #include <dialogs/OBSRemux.hpp>
+#include <utility/RecordingFocusLog.hpp>
 #include <utility/RecordingHealth.hpp>
 #include <dialogs/RecordingDiagnosticsDialog.hpp>
 
@@ -294,6 +295,12 @@ void OBSBasic::RecordingStart()
 	if (recordingHealth && outputHandler)
 		recordingHealth->recordingStarted(outputHandler->fileOutput);
 
+	if (outputHandler) {
+		if (!recordingFocusLog)
+			recordingFocusLog = std::make_shared<RecordingFocusLog>();
+		recordingFocusLog->start(outputHandler->fileOutput);
+	}
+
 	UpdateTaskbarButtons();
 	OnEvent(OBS_FRONTEND_EVENT_RECORDING_STARTED);
 
@@ -318,6 +325,9 @@ void OBSBasic::RecordingStop(int code, QString last_error)
 	if (taskbarElapsedTimer)
 		taskbarElapsedTimer->stop();
 	UpdateTaskbarButtons();
+
+	if (recordingFocusLog)
+		recordingFocusLog->stop();
 
 	if (recordingHealth) {
 		recordingHealth->recordingStopped();
