@@ -5,7 +5,8 @@
     timestamps. Pauses, encoder lag and file splits all make "seconds since
     recording started" wrong, so each change is instead matched to the first
     recorded frame that was rendered at or after it, and gets that frame's
-    position in the file. Replay saves are placed the same way.
+    position in the file. Replay saves and game match events are placed the
+    same way; match events go to a log of their own.
 
     No OBS, Qt or Windows dependencies, and no locking: the owner
     (RecordingFocusLog) serializes access.
@@ -38,10 +39,13 @@ struct FocusPacket {
 
 class FocusTimeline {
 public:
-	/* Text to append to the log belonging to the given video file. */
+	enum class Log { TabOuts, Match };
+
+	/* Text to append to a log belonging to the given video file. */
 	struct Output {
 		std::string videoPath;
 		std::string text;
+		Log log = Log::TabOuts;
 	};
 
 	/* Formats a monotonic time as local wall-clock time. */
@@ -76,11 +80,21 @@ public:
 				if (c.replay != ReplayState::Waiting)
 					continue;
 				c.replay = file.empty() ? ReplayState::Unconfirmed : ReplayState::Saved;
-				c.file = file;
+				c.text = file;
 				writeReady();
 				return;
 			}
 		}
+	}
+
+	/* matchSeconds: the game's own match clock, or -1 */
+	void matchEvent(uint64_t ns, std::string type, std::string text, int64_t matchSeconds, bool paused)
+	{
+		Change c = {ns, {}, paused, matchRecent(ns)};
+		c.matchType = std::move(type);
+		c.text = std::move(text);
+		c.matchSeconds = matchSeconds;
+		pending.push_back(std::move(c));
 	}
 
 	void videoPacket(const FocusPacket &pkt)
@@ -107,9 +121,7 @@ public:
 			/* Packets arrive in decode order, so the first match isn't
 			 * necessarily the earliest frame: keep the lowest pts. */
 			for (Change &c : pending) {
-				if (pkt.renderedNs < c.ns)
-					break; /* later changes can't match either */
-				if (pkt.pts < c.pts)
+				if (pkt.renderedNs >= c.ns && pkt.pts < c.pts)
 					c.pts = pkt.pts;
 			}
 		}
@@ -137,6 +149,10 @@ public:
 		path = std::move(nextPath);
 		basePts = lastKeyframePts;
 		writeStart(lastKeyframeNs);
+
+		matchHeader = false;
+		if (inMatch)
+			writeMatchLine(0.0, "match_running", {}, -1, lastKeyframeNs);
 	}
 
 	/* Recording ended: write what matched a recorded frame. Changes after
@@ -180,7 +196,9 @@ private:
 		bool paused;
 		int64_t pts;
 		ReplayState replay = ReplayState::None;
-		std::string file;
+		std::string text; /* replay: the clip's file name */
+		std::string matchType; /* set for match events only */
+		int64_t matchSeconds = -1;
 	};
 
 	struct Frame {
@@ -207,6 +225,8 @@ private:
 	int64_t lastKeyframePts = 0;
 	uint64_t lastKeyframeNs = 0;
 	int64_t lastDts = 0;
+	bool matchHeader = false; /* this file's match log has been started */
+	bool inMatch = false;
 
 	double toSeconds(int64_t pts) const { return (double)pts * (double)tbNum / (double)tbDen; }
 
@@ -235,23 +255,44 @@ private:
 	void writeLine(double seconds, const char *event, const std::string &fromApp, const std::string &fromProcess,
 		       const FocusTarget &to, uint64_t ns, const std::string &file = {})
 	{
+		append(Log::TabOuts, positionColumns(seconds) + event + "\t" + fromApp + "\t" + to.app + "\t" +
+					     to.monitor + "\t" + to.monitorName + "\t" + fromProcess + "\t" +
+					     to.process + "\t" + (ns ? clock(ns) : std::string()) + "\t" + file +
+					     "\r\n");
+	}
+
+	/* The match log is only created once there is something to put in it. */
+	void writeMatchLine(double seconds, const std::string &event, const std::string &text, int64_t matchSeconds,
+			    uint64_t ns)
+	{
+		if (!matchHeader) {
+			append(Log::Match, "time\tseconds\tevent\ttext\tmatch_time\tclock\r\n");
+			matchHeader = true;
+		}
+		append(Log::Match, positionColumns(seconds) + event + "\t" + text + "\t" +
+					   (matchSeconds >= 0 ? std::to_string(matchSeconds) : std::string()) + "\t" +
+					   (ns ? clock(ns) : std::string()) + "\r\n");
+	}
+
+	static std::string positionColumns(double seconds)
+	{
 		char secs[32];
 		snprintf(secs, sizeof(secs), "%.3f", seconds);
+		return formatPosition(seconds) + "\t" + secs + "\t";
+	}
 
-		std::string line = formatPosition(seconds) + "\t" + secs + "\t" + event + "\t" + fromApp + "\t" +
-				   to.app + "\t" + to.monitor + "\t" + to.monitorName + "\t" + fromProcess + "\t" +
-				   to.process + "\t" + (ns ? clock(ns) : std::string()) + "\t" + file + "\r\n";
-
-		if (!outputs.empty() && outputs.back().videoPath == path)
+	void append(Log log, std::string line)
+	{
+		if (!outputs.empty() && outputs.back().videoPath == path && outputs.back().log == log)
 			outputs.back().text += line;
 		else
-			outputs.push_back({path, std::move(line)});
+			outputs.push_back({path, std::move(line), log});
 	}
 
 	void writeStart(uint64_t ns)
 	{
-		outputs.push_back({path, "time\tseconds\tevent\tfrom\tto\tmonitor\tmonitor_name\tfrom_process\t"
-					 "to_process\tclock\tfile\r\n"});
+		append(Log::TabOuts, "time\tseconds\tevent\tfrom\tto\tmonitor\tmonitor_name\tfrom_process\t"
+				     "to_process\tclock\tfile\r\n");
 		writeLine(0.0, "start", "", "", written, ns);
 	}
 
@@ -262,7 +303,16 @@ private:
 			/* from and to are both the app in front at the time */
 			writeLine(seconds > 0.0 ? seconds : 0.0,
 				  c.replay == ReplayState::Saved ? "replay_saved" : "replay_requested", written.app,
-				  written.process, written, c.ns, c.file);
+				  written.process, written, c.ns, c.text);
+			return;
+		}
+		if (!c.matchType.empty()) {
+			if (c.matchType == "match_start" || c.matchType == "match_running")
+				inMatch = true;
+			else if (c.matchType == "match_end")
+				inMatch = false;
+			writeMatchLine(seconds > 0.0 ? seconds : 0.0, c.paused ? c.matchType + "_paused" : c.matchType,
+				       c.text, c.matchSeconds, c.ns);
 			return;
 		}
 		writeLine(seconds > 0.0 ? seconds : 0.0, c.paused ? "focus_paused" : "focus", written.app,

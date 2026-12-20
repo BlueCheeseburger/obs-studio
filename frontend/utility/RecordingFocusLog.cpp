@@ -11,18 +11,22 @@
 #include <tlhelp32.h>
 #include <io.h>
 
+#include "WarThunderFeed.hpp"
+
+#include <curl/curl.h>
+
 #include <vector>
 
 #pragma comment(lib, "version.lib")
 #endif
 
-std::string RecordingFocusLog::LogPathForVideo(const std::string &videoPath)
+std::string RecordingFocusLog::LogPathForVideo(const std::string &videoPath, FocusTimeline::Log log)
 {
 	size_t slash = videoPath.find_last_of("/\\");
 	size_t dot = videoPath.find_last_of('.');
 	if (dot == std::string::npos || (slash != std::string::npos && dot < slash))
 		dot = videoPath.size();
-	return videoPath.substr(0, dot) + ".tabouts.tsv";
+	return videoPath.substr(0, dot) + (log == FocusTimeline::Log::Match ? ".warthunder.tsv" : ".tabouts.tsv");
 }
 
 #ifndef _WIN32
@@ -38,6 +42,35 @@ namespace {
 
 /* How often to look at which window is in front: under one 60 fps frame. */
 constexpr DWORD kPollMs = 8;
+
+/* War Thunder's status page, reachable only while the game runs. */
+constexpr const char *kMatchPage = "http://127.0.0.1:8111";
+constexpr DWORD kMatchPollMs = 250;
+constexpr int kMatchStatusEvery = 2; /* polls */
+constexpr DWORD kMatchRetryMs = 1000; /* it can hang briefly while loading */
+constexpr DWORD kMatchIdleMs = 5000;
+constexpr int kMatchGoneAfter = 10; /* failed polls */
+constexpr size_t kMatchReplyLimit = 4 * 1024 * 1024;
+
+size_t AppendReply(char *data, size_t size, size_t count, void *param)
+{
+	auto *reply = static_cast<std::string *>(param);
+	if (reply->size() + size * count > kMatchReplyLimit)
+		return 0;
+	reply->append(data, size * count);
+	return size * count;
+}
+
+bool Fetch(CURL *curl, const std::string &path, std::string &reply)
+{
+	reply.clear();
+	std::string url = kMatchPage + path;
+	curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &reply);
+	long code = 0;
+	return curl_easy_perform(curl) == CURLE_OK &&
+	       curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code) == CURLE_OK && code == 200;
+}
 
 std::string ToUtf8(const std::wstring &wide)
 {
@@ -292,7 +325,7 @@ void RecordingFocusLog::replayFinished(const std::string &path)
 void RecordingFocusLog::writeFiles(const std::vector<FocusTimeline::Output> &outputs)
 {
 	for (const FocusTimeline::Output &out : outputs) {
-		std::string path = LogPathForVideo(out.videoPath);
+		std::string path = LogPathForVideo(out.videoPath, out.log);
 		FILE *file = os_fopen(path.c_str(), "ab");
 		if (!file) {
 			blog(LOG_WARNING, "[tab-out log] could not write '%s'", path.c_str());
@@ -329,6 +362,67 @@ void RecordingFocusLog::watch(void *readyEvent)
 	}
 }
 
+void RecordingFocusLog::watchMatches()
+{
+	os_set_thread_name("match log watcher");
+
+	CURL *curl = curl_easy_init();
+	if (!curl)
+		return;
+	curl_easy_setopt(curl, CURLOPT_PROXY, "");
+	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 300L);
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 1000L);
+	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, AppendReply);
+
+	WarThunderFeed feed;
+	std::string reply, mission, map;
+	DWORD wait = 0;
+	int poll = 0;
+	int failures = kMatchGoneAfter;
+	bool found = false;
+
+	while (WaitForSingleObject((HANDLE)stopEvent, wait) == WAIT_TIMEOUT) {
+		std::vector<WarThunderFeed::Event> events;
+		bool ok = Fetch(curl, feed.feedPath(), reply) && feed.feed(reply, events);
+		if (ok && poll++ % kMatchStatusEvery == 0) {
+			std::vector<WarThunderFeed::Event> status;
+			ok = Fetch(curl, "/mission.json", mission) && Fetch(curl, "/map_info.json", map) &&
+			     feed.status(mission, map, status);
+			/* a match's start comes before its first kill, and its end
+			 * after the last */
+			bool started = !status.empty() && status.front().type != "match_end" &&
+				       status.front().type != "match_won" && status.front().type != "match_lost";
+			events.insert(started ? events.begin() : events.end(), status.begin(), status.end());
+		}
+		uint64_t ns = os_gettime_ns();
+
+		if (ok && !found) {
+			found = true;
+			blog(LOG_INFO, "[tab-out log] reading match events from War Thunder");
+		}
+		if (ok) {
+			failures = 0;
+			wait = kMatchPollMs;
+		} else {
+			feed.disconnected();
+			poll = 0;
+			if (failures < kMatchGoneAfter && ++failures == kMatchGoneAfter)
+				feed.closed(events);
+			wait = failures < kMatchGoneAfter ? kMatchRetryMs : kMatchIdleMs;
+		}
+		if (events.empty())
+			continue;
+
+		OBSOutputAutoRelease output = obs_weak_output_get_output(weakOutput);
+		bool paused = output && obs_output_paused(output);
+		for (WarThunderFeed::Event &event : events)
+			queue({nullptr, 0, nullptr, ns, paused, Kind::Match, Clean(std::move(event.text)),
+			       std::move(event.type), event.matchSeconds});
+	}
+	curl_easy_cleanup(curl);
+}
+
 void RecordingFocusLog::work(std::string videoPath)
 {
 	os_set_thread_name("tab-out log writer");
@@ -342,10 +436,16 @@ void RecordingFocusLog::work(std::string videoPath)
 			changes.pop_front();
 
 			if (change.kind != Kind::Window) {
-				if (timeline && change.kind == Kind::ReplayRequested)
+				if (!timeline)
+					continue;
+				if (change.kind == Kind::ReplayRequested)
 					timeline->replayRequested(change.ns);
-				else if (timeline)
-					timeline->replayFinished(change.file);
+				else if (change.kind == Kind::ReplayFinished)
+					timeline->replayFinished(change.text);
+				else
+					timeline->matchEvent(change.ns, std::move(change.matchType),
+							     std::move(change.text), change.matchSeconds,
+							     change.paused);
 				continue;
 			}
 
@@ -441,6 +541,7 @@ void RecordingFocusLog::start(obs_output_t *output)
 	WaitForSingleObject(ready, INFINITE);
 	CloseHandle(ready);
 	worker = std::thread(&RecordingFocusLog::work, this, videoPath);
+	matchWatcher = std::thread(&RecordingFocusLog::watchMatches, this);
 
 	fileChangedSignal.Connect(obs_output_get_signal_handler(output), "file_changed", FileChanged, this);
 	obs_output_add_packet_callback(output, PacketCallback, this);
@@ -460,6 +561,7 @@ void RecordingFocusLog::stop()
 
 	SetEvent((HANDLE)stopEvent);
 	watcher.join();
+	matchWatcher.join();
 	CloseHandle((HANDLE)stopEvent);
 	stopEvent = nullptr;
 	{

@@ -35,6 +35,7 @@ target_sources(
     utility/FocusTimeline.hpp
     utility/RecordingFocusLog.cpp
     utility/RecordingFocusLog.hpp
+    utility/WarThunderFeed.hpp
     utility/RecordingHealth.cpp
     utility/RecordingHealth.hpp
     utility/OBSCanvas.cpp

@@ -4,6 +4,10 @@
     timeline. One log per file when the recording splits. Also marks when
     replays were saved, with the clip's file name.
 
+    While War Thunder runs, its kill feed and match starts/ends go to
+    "<video name>.warthunder.tsv" the same way. They come from the status page
+    the game itself serves to this PC; nothing else on that page is logged.
+
     Watches from outside only: it asks Windows which window is in front
     (nothing is loaded into other processes) and looks up the process name
     with limited query rights. Window titles are never read.
@@ -41,14 +45,15 @@ public:
 	void replayRequested(uint64_t ns);
 	void replayFinished(const std::string &path);
 
-	static std::string LogPathForVideo(const std::string &videoPath);
+	static std::string LogPathForVideo(const std::string &videoPath,
+					   FocusTimeline::Log log = FocusTimeline::Log::TabOuts);
 
 #ifdef _WIN32
 private:
 	OBSWeakOutputAutoRelease weakOutput;
 	OBSSignal fileChangedSignal;
 
-	enum class Kind { Window, ReplayRequested, ReplayFinished };
+	enum class Kind { Window, ReplayRequested, ReplayFinished, Match };
 
 	struct WindowChange {
 		void *window;
@@ -58,7 +63,9 @@ private:
 		uint64_t ns;
 		bool paused;
 		Kind kind = Kind::Window;
-		std::string file;
+		std::string text;
+		std::string matchType;
+		int64_t matchSeconds = -1;
 	};
 
 	/* Notes when changes happen and nothing else, so that a slow lookup
@@ -68,7 +75,11 @@ private:
 	void *lastWindow = nullptr; /* watcher thread only */
 	unsigned long lastWindowPid = 0;
 
-	/* Looks up names and writes the file. */
+	/* Asks War Thunder for match events. On its own so that a slow reply
+	 * can't delay the watcher. */
+	std::thread matchWatcher;
+
+	/* Looks up names and writes the files. */
 	std::thread worker;
 	std::condition_variable wake;
 	std::map<std::string, std::string> appNames; /* worker thread only */
@@ -80,6 +91,7 @@ private:
 	bool quit = false;
 
 	void watch(void *readyEvent);
+	void watchMatches();
 	void work(std::string videoPath);
 	void queue(WindowChange change);
 	void checkWindow(void *window, uint64_t ns);
