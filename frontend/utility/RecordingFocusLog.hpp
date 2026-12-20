@@ -1,7 +1,8 @@
 /******************************************************************************
     Logs foreground-window changes ("tab-outs") during a recording to
     "<video name>.tabouts.tsv" next to the video, timed on the video's own
-    timeline. One log per file when the recording splits.
+    timeline. One log per file when the recording splits. Also marks when
+    replays were saved, with the clip's file name.
 
     Watches from outside only: it asks Windows which window is in front
     (nothing is loaded into other processes) and looks up the process name
@@ -35,12 +36,19 @@ public:
 	/* Safe to call when not running. Must run before the output goes away. */
 	void stop();
 
+	/* Both are ignored when not running. path: the saved clip, or empty if
+	 * the save didn't finish. */
+	void replayRequested(uint64_t ns);
+	void replayFinished(const std::string &path);
+
 	static std::string LogPathForVideo(const std::string &videoPath);
 
 #ifdef _WIN32
 private:
 	OBSWeakOutputAutoRelease weakOutput;
 	OBSSignal fileChangedSignal;
+
+	enum class Kind { Window, ReplayRequested, ReplayFinished };
 
 	struct WindowChange {
 		void *window;
@@ -49,6 +57,8 @@ private:
 		void *monitor;
 		uint64_t ns;
 		bool paused;
+		Kind kind = Kind::Window;
+		std::string file;
 	};
 
 	/* Notes when changes happen and nothing else, so that a slow lookup
@@ -71,6 +81,7 @@ private:
 
 	void watch(void *readyEvent);
 	void work(std::string videoPath);
+	void queue(WindowChange change);
 	void checkWindow(void *window, uint64_t ns);
 	FocusTarget describe(const WindowChange &change);
 	static void writeFiles(const std::vector<FocusTimeline::Output> &outputs);

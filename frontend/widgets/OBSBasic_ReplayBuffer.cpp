@@ -20,6 +20,7 @@
 #include "OBSBasic.hpp"
 
 #include <components/UIValidation.hpp>
+#include <utility/RecordingFocusLog.hpp>
 
 #include <qt-wrappers.hpp>
 
@@ -186,6 +187,9 @@ void OBSBasic::ReplayBufferSave()
 
 	OnEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVING);
 
+	if (recordingFocusLog)
+		recordingFocusLog->replayRequested(os_gettime_ns());
+
 	calldata_t cd = {0};
 	proc_handler_t *ph = obs_output_get_proc_handler(outputHandler->replayBuffer);
 	proc_handler_call(ph, "save", &cd);
@@ -205,6 +209,8 @@ void OBSBasic::ReplayBufferSave()
 		if (replaySavesDone >= request)
 			return;
 		replaySavesDone = request; /* let the next press try again */
+		if (recordingFocusLog)
+			recordingFocusLog->replayFinished({});
 		blog(LOG_WARNING, "Replay save gave up after 90 s with nothing written");
 		QString msg = QStringLiteral("Replay wasn't saved after 90 seconds: the video encoder stopped "
 					     "delivering new video. Try stopping and restarting the replay buffer.");
@@ -296,6 +302,8 @@ void OBSBasic::ReplayBufferSaved()
 	ui->statusbar->ShowReplayBufferSavedMessage(QT_UTF8(path.c_str()));
 	lastReplay = path;
 	replaySavesDone = replaySaveRequests;
+	if (recordingFocusLog)
+		recordingFocusLog->replayFinished(path);
 	calldata_free(&cd);
 
 	OnEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED);
@@ -338,6 +346,8 @@ void OBSBasic::ReplayBufferStop(int code)
 
 	/* a save can't complete once the buffer has stopped */
 	replaySavesDone = replaySaveRequests;
+	if (recordingFocusLog)
+		recordingFocusLog->replayFinished({});
 
 	OnEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED);
 	UpdateTaskbarButtons();

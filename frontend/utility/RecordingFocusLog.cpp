@@ -29,6 +29,8 @@ std::string RecordingFocusLog::LogPathForVideo(const std::string &videoPath)
 
 void RecordingFocusLog::start(obs_output_t *) {}
 void RecordingFocusLog::stop() {}
+void RecordingFocusLog::replayRequested(uint64_t) {}
+void RecordingFocusLog::replayFinished(const std::string &) {}
 
 #else
 
@@ -260,11 +262,31 @@ void RecordingFocusLog::checkWindow(void *window, uint64_t ns)
 
 	OBSOutputAutoRelease output = obs_weak_output_get_output(weakOutput);
 	bool paused = output && obs_output_paused(output);
+	queue({window, pid, monitor, ns, paused});
+}
+
+void RecordingFocusLog::queue(WindowChange change)
+{
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		changes.push_back({window, pid, monitor, ns, paused});
+		changes.push_back(std::move(change));
 	}
 	wake.notify_one();
+}
+
+/* These go through the same queue as window changes, which keeps them all in
+ * order. The first entry is always the window in front at the start. */
+void RecordingFocusLog::replayRequested(uint64_t ns)
+{
+	if (watcher.joinable())
+		queue({nullptr, 0, nullptr, ns, false, Kind::ReplayRequested});
+}
+
+void RecordingFocusLog::replayFinished(const std::string &path)
+{
+	if (watcher.joinable())
+		queue({nullptr, 0, nullptr, 0, false, Kind::ReplayFinished,
+		       Clean(path.substr(path.find_last_of("/\\") + 1))});
 }
 
 void RecordingFocusLog::writeFiles(const std::vector<FocusTimeline::Output> &outputs)
@@ -316,8 +338,16 @@ void RecordingFocusLog::work(std::string videoPath)
 		wake.wait(lock, [this] { return quit || !changes.empty() || (timeline && timeline->hasOutput()); });
 
 		while (!changes.empty()) {
-			WindowChange change = changes.front();
+			WindowChange change = std::move(changes.front());
 			changes.pop_front();
+
+			if (change.kind != Kind::Window) {
+				if (timeline && change.kind == Kind::ReplayRequested)
+					timeline->replayRequested(change.ns);
+				else if (timeline)
+					timeline->replayFinished(change.file);
+				continue;
+			}
 
 			lock.unlock();
 			FocusTarget target = describe(change);

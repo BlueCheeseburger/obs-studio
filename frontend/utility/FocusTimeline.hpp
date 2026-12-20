@@ -5,7 +5,7 @@
     timestamps. Pauses, encoder lag and file splits all make "seconds since
     recording started" wrong, so each change is instead matched to the first
     recorded frame that was rendered at or after it, and gets that frame's
-    position in the file.
+    position in the file. Replay saves are placed the same way.
 
     No OBS, Qt or Windows dependencies, and no locking: the owner
     (RecordingFocusLog) serializes access.
@@ -56,14 +56,31 @@ public:
 
 	void focusChanged(uint64_t ns, FocusTarget target, bool paused)
 	{
-		/* Looking up the app takes a moment, so its frame may already
-		 * have gone by. */
-		int64_t pts = INT64_MAX;
-		for (const Frame &f : recent) {
-			if (f.ns >= ns && f.pts < pts)
-				pts = f.pts;
+		pending.push_back({ns, std::move(target), paused, matchRecent(ns)});
+	}
+
+	/* Save Replay was pressed. The line waits for replayFinished(), and
+	 * later changes wait behind it, so the log stays in time order. */
+	void replayRequested(uint64_t ns)
+	{
+		Change c = {ns, {}, false, matchRecent(ns)};
+		c.replay = ReplayState::Waiting;
+		pending.push_back(std::move(c));
+	}
+
+	/* file: name of the saved clip, or empty if nothing was saved */
+	void replayFinished(const std::string &file)
+	{
+		for (std::deque<Change> *queue : {&resolved, &pending}) {
+			for (Change &c : *queue) {
+				if (c.replay != ReplayState::Waiting)
+					continue;
+				c.replay = file.empty() ? ReplayState::Unconfirmed : ReplayState::Saved;
+				c.file = file;
+				writeReady();
+				return;
+			}
 		}
-		pending.push_back({ns, std::move(target), paused, pts});
 	}
 
 	void videoPacket(const FocusPacket &pkt)
@@ -104,16 +121,13 @@ public:
 			pending.pop_front();
 		}
 
-		/* A split takes effect a few packets after its keyframe. Hold
-		 * entries briefly so they land in the right file. */
-		while (!resolved.empty() && toSeconds(pkt.dts - resolved.front().pts) >= kHoldSeconds) {
-			writeChange(resolved.front());
-			resolved.pop_front();
-		}
+		lastDts = pkt.dts;
+		writeReady();
 	}
 
 	/* The output moved on to a new file, which begins at the keyframe seen
-	 * last; its timeline restarts from zero there. */
+	 * last; its timeline restarts from zero there. A replay still being
+	 * saved is written as unconfirmed rather than holding up the split. */
 	void fileChanged(std::string nextPath)
 	{
 		while (!resolved.empty() && resolved.front().pts < lastKeyframePts) {
@@ -158,11 +172,15 @@ public:
 	}
 
 private:
+	enum class ReplayState { None, Waiting, Saved, Unconfirmed };
+
 	struct Change {
 		uint64_t ns;
 		FocusTarget to;
 		bool paused;
 		int64_t pts;
+		ReplayState replay = ReplayState::None;
+		std::string file;
 	};
 
 	struct Frame {
@@ -188,18 +206,41 @@ private:
 	int64_t basePts = 0;
 	int64_t lastKeyframePts = 0;
 	uint64_t lastKeyframeNs = 0;
+	int64_t lastDts = 0;
 
 	double toSeconds(int64_t pts) const { return (double)pts * (double)tbNum / (double)tbDen; }
 
+	/* The lookup or the request may arrive after its frame has gone by. */
+	int64_t matchRecent(uint64_t ns) const
+	{
+		int64_t pts = INT64_MAX;
+		for (const Frame &f : recent) {
+			if (f.ns >= ns && f.pts < pts)
+				pts = f.pts;
+		}
+		return pts;
+	}
+
+	/* A split takes effect a few packets after its keyframe. Hold entries
+	 * briefly so they land in the right file. */
+	void writeReady()
+	{
+		while (!resolved.empty() && resolved.front().replay != ReplayState::Waiting &&
+		       toSeconds(lastDts - resolved.front().pts) >= kHoldSeconds) {
+			writeChange(resolved.front());
+			resolved.pop_front();
+		}
+	}
+
 	void writeLine(double seconds, const char *event, const std::string &fromApp, const std::string &fromProcess,
-		       const FocusTarget &to, uint64_t ns)
+		       const FocusTarget &to, uint64_t ns, const std::string &file = {})
 	{
 		char secs[32];
 		snprintf(secs, sizeof(secs), "%.3f", seconds);
 
 		std::string line = formatPosition(seconds) + "\t" + secs + "\t" + event + "\t" + fromApp + "\t" +
 				   to.app + "\t" + to.monitor + "\t" + to.monitorName + "\t" + fromProcess + "\t" +
-				   to.process + "\t" + (ns ? clock(ns) : std::string()) + "\r\n";
+				   to.process + "\t" + (ns ? clock(ns) : std::string()) + "\t" + file + "\r\n";
 
 		if (!outputs.empty() && outputs.back().videoPath == path)
 			outputs.back().text += line;
@@ -210,13 +251,20 @@ private:
 	void writeStart(uint64_t ns)
 	{
 		outputs.push_back({path, "time\tseconds\tevent\tfrom\tto\tmonitor\tmonitor_name\tfrom_process\t"
-					 "to_process\tclock\r\n"});
+					 "to_process\tclock\tfile\r\n"});
 		writeLine(0.0, "start", "", "", written, ns);
 	}
 
 	void writeChange(const Change &c)
 	{
 		double seconds = toSeconds(c.pts - basePts);
+		if (c.replay != ReplayState::None) {
+			/* from and to are both the app in front at the time */
+			writeLine(seconds > 0.0 ? seconds : 0.0,
+				  c.replay == ReplayState::Saved ? "replay_saved" : "replay_requested", written.app,
+				  written.process, written, c.ns, c.file);
+			return;
+		}
 		writeLine(seconds > 0.0 ? seconds : 0.0, c.paused ? "focus_paused" : "focus", written.app,
 			  written.process, c.to, c.ns);
 		written = c.to;
