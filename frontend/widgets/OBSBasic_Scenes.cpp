@@ -27,6 +27,8 @@
 #include <QLineEdit>
 #include <QWidgetAction>
 
+#include <algorithm>
+#include <cstdlib>
 #include <vector>
 
 using namespace std;
@@ -233,7 +235,10 @@ void OBSBasic::AddSceneItem(OBSSceneItem item)
 		blog(LOG_INFO, "User added source '%s' (%s) to scene '%s'", obs_source_get_name(itemSource),
 		     obs_source_get_id(itemSource), obs_source_get_name(sceneSource));
 
-		obs_scene_enum_items(scene, select_one, (obs_sceneitem_t *)item);
+		/* Selecting something the Sources list doesn't show would leave
+		 * it selected unseen, and the next Remove would take it too. */
+		if (!SourceTreeModel::IsHidden(item))
+			obs_scene_enum_items(scene, select_one, (obs_sceneitem_t *)item);
 	}
 }
 
@@ -878,6 +883,30 @@ void OBSBasic::CreateSceneUndoRedoAction(const QString &action_name, OBSData und
 	undo_s.add_action(action_name, undo_redo, undo_redo, undo_json, redo_json);
 }
 
+/* Moving past a source that the Sources list doesn't show would look like
+ * nothing happened, so those are stepped over. */
+static int MoveSteps(obs_sceneitem_t *item, enum obs_order_movement movement)
+{
+	if (movement != OBS_ORDER_MOVE_UP && movement != OBS_ORDER_MOVE_DOWN)
+		return 1;
+
+	std::vector<obs_sceneitem_t *> siblings;
+	auto collect = [](obs_scene_t *, obs_sceneitem_t *sibling, void *param) {
+		static_cast<std::vector<obs_sceneitem_t *> *>(param)->push_back(sibling);
+		return true;
+	};
+	obs_scene_enum_items(obs_sceneitem_get_scene(item), collect, &siblings);
+
+	/* listed from the bottom up */
+	int step = movement == OBS_ORDER_MOVE_UP ? 1 : -1;
+	int start = (int)(std::find(siblings.begin(), siblings.end(), item) - siblings.begin());
+	for (int i = start + step; i >= 0 && i < (int)siblings.size(); i += step) {
+		if (!SourceTreeModel::IsHidden(siblings[i]))
+			return std::abs(i - start);
+	}
+	return 0;
+}
+
 void OBSBasic::MoveSceneItem(enum obs_order_movement movement, const QString &action_name)
 {
 	OBSSceneItem item = GetCurrentSceneItem();
@@ -895,7 +924,8 @@ void OBSBasic::MoveSceneItem(enum obs_order_movement movement, const QString &ac
 
 	OBSData undo_data = BackupScene(scene, &sources);
 
-	obs_sceneitem_set_order(item, movement);
+	for (int steps = MoveSteps(item, movement); steps > 0; steps--)
+		obs_sceneitem_set_order(item, movement);
 
 	const char *source_name = obs_source_get_name(source);
 	const char *scene_name = obs_source_get_name(obs_scene_get_source(scene));

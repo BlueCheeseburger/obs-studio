@@ -904,7 +904,7 @@ static bool remove_items(obs_scene_t *, obs_sceneitem_t *item, void *param)
 {
 	vector<OBSSceneItem> &items = *static_cast<vector<OBSSceneItem> *>(param);
 
-	if (obs_sceneitem_selected(item)) {
+	if (obs_sceneitem_selected(item) && !SourceTreeModel::IsHidden(item)) {
 		items.emplace_back(item);
 	} else if (obs_sceneitem_is_group(item)) {
 		obs_sceneitem_group_enum_items(item, remove_items, &items);

@@ -3864,6 +3864,59 @@ static void obs_sceneitem_move_hotkeys(obs_scene_t *parent, obs_sceneitem_t *ite
 	obs_data_array_release(data1);
 }
 
+static size_t find_order_info(const struct obs_sceneitem_order_info *items, size_t size, const obs_sceneitem_t *item)
+{
+	for (size_t i = 0; i < size; i++) {
+		if (items[i].item == item)
+			return i;
+	}
+	return DARRAY_INVALID;
+}
+
+/* Copies the requested order, adding any scene item it leaves out: relinking
+ * without those would silently drop them from the scene. Each keeps its group
+ * and its place after the sibling it currently follows. */
+static void complete_order_info(obs_scene_t *scene, const struct obs_sceneitem_order_info *order, size_t order_size,
+				struct obs_sceneitem_order_info **items_out, size_t *size_out)
+{
+	DARRAY(struct obs_sceneitem_order_info) items;
+	struct obs_sceneitem_order_info *cur;
+	size_t cur_size;
+
+	da_init(items);
+	da_push_back_array(items, order, order_size);
+	build_current_order_info(scene, &cur, &cur_size);
+
+	for (size_t i = 0; i < cur_size; i++) {
+		if (find_order_info(items.array, items.num, cur[i].item) != DARRAY_INVALID)
+			continue;
+
+		/* A group comes before its sub-items, so it's listed by now. */
+		size_t pos = cur[i].group ? find_order_info(items.array, items.num, cur[i].group) + 1 : 0;
+
+		for (size_t j = i; j > 0; j--) {
+			const struct obs_sceneitem_order_info *before = &cur[j - 1];
+			if (before->group != cur[i].group)
+				continue;
+
+			size_t idx = find_order_info(items.array, items.num, before->item);
+			if (items.array[idx].group != cur[i].group)
+				continue; /* moved into or out of a group */
+
+			pos = idx + 1;
+			while (pos < items.num && items.array[pos].group == before->item)
+				pos++;
+			break;
+		}
+
+		da_insert(items, pos, &cur[i]);
+	}
+
+	bfree(cur);
+	*items_out = items.array;
+	*size_out = items.num;
+}
+
 bool obs_scene_reorder_items2(obs_scene_t *scene, struct obs_sceneitem_order_info *item_order, size_t item_order_size)
 {
 	if (!scene || !item_order_size || !item_order)
@@ -3875,7 +3928,10 @@ bool obs_scene_reorder_items2(obs_scene_t *scene, struct obs_sceneitem_order_inf
 
 	full_lock(scene);
 
+	complete_order_info(scene, item_order, item_order_size, &item_order, &item_order_size);
+
 	if (sceneitems_match2(scene, item_order, item_order_size)) {
+		bfree(item_order);
 		full_unlock(scene);
 		obs_scene_release(scene);
 		return false;
@@ -3951,6 +4007,7 @@ bool obs_scene_reorder_items2(obs_scene_t *scene, struct obs_sceneitem_order_inf
 		prev = item;
 	}
 
+	bfree(item_order);
 	full_unlock(scene);
 
 	signal_reorder(scene->first_item);
