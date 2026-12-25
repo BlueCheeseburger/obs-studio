@@ -6,7 +6,8 @@
     1. Live encoder watchdog — while recording, polls the video output's
        skipped-frame counters every 2 s. Sustained skipping (encoder
        overloaded) raises an alert within seconds, while the recording is
-       still running.
+       still running, again if it gets much worse, and once more when it is
+       over. See EncoderSkipTracker.
 
     2. Live freeze watchdog — while recording, samples a small downscaled
        copy of the actual pre-encode picture (~1/s) and the raw mixed audio
@@ -30,7 +31,9 @@
        background thread demuxes the file and reads video packet timestamps
        (no decoding), bucketing frames per second. Stretches where the
        effective framerate fell well below nominal raise an alert. This is
-       ground truth for what actually landed on disk.
+       ground truth for what actually landed on disk. Seconds with almost
+       no new pictures are also counted, but only inside stretches where
+       the live watchdog saw the encoder skipping.
 
        Caveat this guards against: a stretch of near-empty delta packets
        (the "content collapse" signal used to catch frozen/duplicate
@@ -46,6 +49,8 @@
 ******************************************************************************/
 
 #pragma once
+
+#include "EncoderSkipTracker.hpp"
 
 #include <obs.hpp>
 
@@ -80,6 +85,9 @@ signals:
 	 * notification + flashing tray icon. */
 	void healthAlert(const QString &message);
 
+	/* The trouble reported by healthAlert() is over. */
+	void healthRecovered(const QString &message);
+
 	/* Detection/logging only, no notification or tray flash: the freeze
 	 * watchdog (picture stuck while audio active) and the post-recording
 	 * file probe. Both still run and still log every finding — just without
@@ -95,8 +103,7 @@ private:
 
 	uint32_t lastSkipped = 0;
 	uint32_t lastTotal = 0;
-	int badPolls = 0;
-	bool liveAlerted = false;
+	EncoderSkipTracker skipTracker;
 
 	/* stall watchdog: no new video reaching or leaving the encoder (e.g.
 	 * the GPU hung). Unlike skipping, a total stall produces no frames to

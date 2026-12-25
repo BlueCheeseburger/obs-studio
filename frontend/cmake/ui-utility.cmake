@@ -36,6 +36,7 @@ target_sources(
     utility/RecordingFocusLog.cpp
     utility/RecordingFocusLog.hpp
     utility/WarThunderFeed.hpp
+    utility/EncoderSkipTracker.hpp
     utility/RecordingHealth.cpp
     utility/RecordingHealth.hpp
     utility/OBSCanvas.cpp

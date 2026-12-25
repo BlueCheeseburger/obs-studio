@@ -508,6 +508,12 @@ void OBSBasic::RecordingHealthAlert(const QString &message)
 	StartTrayAlertFlash();
 }
 
+void OBSBasic::RecordingHealthRecovered(const QString &message)
+{
+	blog(LOG_INFO, "[recording health] %s", QT_TO_UTF8(message));
+	SysTrayNotify(message, QSystemTrayIcon::Information);
+}
+
 /* Hotkey entry point: runs the diagnostics checklist headlessly and reports
  * via desktop notification, so it can be triggered from inside a fullscreen
  * game without switching to OBS. The dialog is never shown and deletes

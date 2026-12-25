@@ -1057,6 +1057,7 @@ private:
 
 private slots:
 	void RecordingHealthAlert(const QString &message);
+	void RecordingHealthRecovered(const QString &message);
 	void RecordingHealthAlertSilent(const QString &message);
 
 public:

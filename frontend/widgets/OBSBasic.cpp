@@ -1201,6 +1201,7 @@ void OBSBasic::OBSInit()
 
 	recordingHealth = new RecordingHealthMonitor(this);
 	connect(recordingHealth, &RecordingHealthMonitor::healthAlert, this, &OBSBasic::RecordingHealthAlert);
+	connect(recordingHealth, &RecordingHealthMonitor::healthRecovered, this, &OBSBasic::RecordingHealthRecovered);
 	connect(recordingHealth, &RecordingHealthMonitor::healthAlertSilent, this,
 		&OBSBasic::RecordingHealthAlertSilent);
 

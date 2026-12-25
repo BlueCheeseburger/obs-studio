@@ -22,8 +22,6 @@ extern "C" {
 
 /* live watchdog tuning */
 static constexpr int kPollMs = 2000;
-static constexpr double kLiveSkipRatio = 0.10;  /* >10% skipped in a window */
-static constexpr int kLiveBadPolls = 3;         /* ~6 s sustained */
 static constexpr uint32_t kLiveMinFrames = 30;  /* ignore tiny windows */
 
 /* live freeze watchdog tuning.
@@ -57,6 +55,7 @@ static constexpr int kBaselineSeconds = 180;      /* self-baseline window at fil
 static constexpr double kCollapseFactor = 0.50;   /* "collapsed" = below half the baseline */
 static constexpr int kCollapseMinRun = 30;        /* alert on this many consecutive bad s */
 static constexpr double kCollapseMinShare = 0.20; /* ... or this share of the whole file */
+static constexpr int kFrozenMinSeconds = 10;      /* alert at this many frozen seconds while skipping */
 static constexpr double kCollapseCorroborationRatio = 0.02; /* live skip ratio needed to trust a collapse */
 
 RecordingHealthMonitor::RecordingHealthMonitor(QObject *parent) : QObject(parent) {}
@@ -79,8 +78,7 @@ void RecordingHealthMonitor::recordingStarted(obs_output_t *output)
 	video_t *video = obs_output_video(output);
 	lastSkipped = video ? video_output_get_skipped_frames(video) : 0;
 	lastTotal = video ? video_output_get_total_frames(video) : 0;
-	badPolls = 0;
-	liveAlerted = false;
+	skipTracker.reset();
 	maxLiveSkipRatio = 0.0;
 	pollsSinceSkip = 1000000;
 	lastEncodedFrames = obs_output_get_total_frames(output);
@@ -144,6 +142,11 @@ void RecordingHealthMonitor::recordingStopped()
 {
 	if (pollTimer)
 		pollTimer->stop();
+
+	/* the file probe lines its seconds up with this */
+	OBSOutputAutoRelease output = obs_weak_output_get_output(weakOutput);
+	if (output)
+		lastEncodedFrames = obs_output_get_total_frames(output);
 	weakOutput = nullptr;
 
 	if (rawVideoTapActive) {
@@ -209,20 +212,30 @@ void RecordingHealthMonitor::poll()
 	else if (pollsSinceSkip < 1000000)
 		pollsSinceSkip++;
 
-	if (ratio > kLiveSkipRatio) {
-		badPolls++;
-	} else {
-		badPolls = 0;
-	}
+	const bool wasSkipping = skipTracker.inStretch();
+	const EncoderSkipTracker::Event event = skipTracker.update(ratio, encoded);
+	const int pct = (int)(skipTracker.average() * 100.0);
+	const int worstPct = (int)(skipTracker.worstRatio() * 100.0);
 
-	if (badPolls >= kLiveBadPolls && !liveAlerted) {
-		liveAlerted = true;
-		int pct = (int)(ratio * 100.0);
+	if (!wasSkipping && skipTracker.inStretch()) {
 		blog(LOG_WARNING,
 		     "[recording health] live: encoder skipping %d%% of frames "
 		     "(%u of %u in the last window)",
 		     pct, dSkipped, dTotal);
+	} else if (wasSkipping && !skipTracker.inStretch()) {
+		blog(LOG_INFO, "[recording health] live: encoder keeping up again (worst window skipped %d%%)",
+		     worstPct);
+	}
+
+	if (event == EncoderSkipTracker::Event::Started) {
 		emit healthAlert(QTStr("Basic.RecordingHealth.LiveAlert").arg(pct));
+	} else if (event == EncoderSkipTracker::Event::Worse) {
+		emit healthAlert(QTStr("Basic.RecordingHealth.LiveWorseAlert").arg(pct));
+	} else if (event == EncoderSkipTracker::Event::Recovered) {
+		const EncoderSkipTracker::Stretch &last = skipTracker.stretches().back();
+		const double fps = video_output_get_frame_rate(video);
+		const int seconds = fps > 0.0 ? (int)((double)(last.end - last.begin) / fps) : 0;
+		emit healthRecovered(QTStr("Basic.RecordingHealth.LiveRecovered").arg(seconds).arg(worstPct));
 	}
 
 	/* live freeze watchdog. A frozen picture by itself proves nothing —
@@ -410,6 +423,9 @@ struct ProbeResult {
 	double baselineContentFps = 0.0;
 	int collapseSeconds = 0;
 	int worstCollapseRun = 0;
+
+	/* per second: packets big enough to hold a new picture */
+	std::vector<uint32_t> freshPackets;
 };
 
 static ProbeResult probe_file(const QString &path, double nominalFps)
@@ -457,6 +473,8 @@ static ProbeResult probe_file(const QString &path, double nominalFps)
 	std::vector<std::vector<uint32_t>> secondSizes;
 	std::vector<uint32_t> allSizes;
 	double tb = av_q2d(stream->time_base);
+	const int width = stream->codecpar->width;
+	const int height = stream->codecpar->height;
 
 	AVPacket *pkt = av_packet_alloc();
 	while (av_read_frame(fmt, pkt) >= 0) {
@@ -487,6 +505,15 @@ static ProbeResult probe_file(const QString &path, double nominalFps)
 		std::sort(sorted.begin(), sorted.end());
 		uint32_t floorBytes = sorted[sorted.size() / 10]; /* 10th percentile */
 		contentThreshold = std::max<uint32_t>(64, floorBytes * kContentFloorMultiplier);
+	}
+
+	const uint32_t repeatLimit = repeatedPacketLimit(width, height);
+	res.freshPackets.resize(secondSizes.size(), 0);
+	for (size_t i = 0; i < secondSizes.size(); i++) {
+		for (uint32_t sz : secondSizes[i]) {
+			if (sz > repeatLimit)
+				res.freshPackets[i]++;
+		}
 	}
 
 	std::vector<uint32_t> content(secondSizes.size(), 0);
@@ -569,8 +596,15 @@ void RecordingHealthMonitor::checkFileAsync(const QString &path, double nominalF
 
 	QPointer<RecordingHealthMonitor> guard(this);
 	double liveSkipRatio = maxLiveSkipRatio;
+	std::vector<EncoderSkipTracker::Stretch> stretches = skipTracker.stretches();
 
-	std::thread([guard, path, nominalFps, liveSkipRatio]() {
+	/* where in the recording this file ends: now, for a split segment */
+	int64_t endFrame = lastEncodedFrames;
+	OBSOutputAutoRelease output = obs_weak_output_get_output(weakOutput);
+	if (output)
+		endFrame = obs_output_get_total_frames(output);
+
+	std::thread([guard, path, nominalFps, liveSkipRatio, stretches, endFrame]() {
 		ProbeResult res = probe_file(path, nominalFps);
 
 		QString fileName = QFileInfo(path).fileName();
@@ -591,7 +625,15 @@ void RecordingHealthMonitor::checkFileAsync(const QString &path, double nominalF
 		     res.baselineContentFps, res.collapseSeconds, colPct, res.worstCollapseRun,
 		     liveSkipRatio * 100.0);
 
+		FrozenSeconds frozen = frozenSecondsWhileSkipping(res.freshPackets, stretches, endFrame, res.nominalFps);
+		if (!stretches.empty())
+			blog(LOG_INFO,
+			     "[recording health] probe '%s': %d s looked frozen while the encoder was skipping "
+			     "frames (worst run %d s)",
+			     QT_TO_UTF8(fileName), frozen.total, frozen.worstRun);
+
 		bool gapAlert = res.gapSeconds >= kFileMinBadSeconds;
+		bool frozenAlert = frozen.total >= kFrozenMinSeconds;
 		bool collapseCandidate = res.worstCollapseRun >= kCollapseMinRun ||
 					 (res.totalSeconds > 0 &&
 					  (double)res.collapseSeconds / (double)res.totalSeconds >= kCollapseMinShare);
@@ -612,11 +654,15 @@ void RecordingHealthMonitor::checkFileAsync(const QString &path, double nominalF
 			     QT_TO_UTF8(fileName), liveSkipRatio * 100.0);
 		}
 
-		if (!gapAlert && !collapseAlert)
+		if (!gapAlert && !collapseAlert && !frozenAlert)
 			return;
 
 		int pct = gapAlert ? gapPct : colPct;
 		int worst = gapAlert ? res.worstGapRun : res.worstCollapseRun;
+		if (frozenAlert && !gapAlert && !collapseAlert) {
+			pct = frozen.total * 100 / std::max(res.totalSeconds, 1);
+			worst = frozen.worstRun;
+		}
 
 		QString msg = QTStr("Basic.RecordingHealth.FileAlert").arg(fileName).arg(pct).arg(worst);
 
