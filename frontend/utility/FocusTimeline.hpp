@@ -151,7 +151,9 @@ public:
 		writeStart(lastKeyframeNs);
 
 		matchHeader = false;
-		if (inMatch)
+		if (feedLost)
+			writeMatchLine(0.0, "feed_lost", lostText, -1, lastKeyframeNs);
+		else if (inMatch)
 			writeMatchLine(0.0, "match_running", {}, -1, lastKeyframeNs);
 	}
 
@@ -227,6 +229,8 @@ private:
 	int64_t lastDts = 0;
 	bool matchHeader = false; /* this file's match log has been started */
 	bool inMatch = false;
+	bool feedLost = false; /* the game runs but sends no events */
+	std::string lostText;
 
 	double toSeconds(int64_t pts) const { return (double)pts * (double)tbNum / (double)tbDen; }
 
@@ -311,6 +315,11 @@ private:
 				inMatch = true;
 			else if (c.matchType == "match_end")
 				inMatch = false;
+			else if (c.matchType == "feed_lost") {
+				feedLost = true;
+				lostText = c.text;
+			} else if (c.matchType == "feed_back" || c.matchType == "game_closed")
+				feedLost = false;
 			writeMatchLine(seconds > 0.0 ? seconds : 0.0, c.paused ? c.matchType + "_paused" : c.matchType,
 				       c.text, c.matchSeconds, c.ns);
 			return;

@@ -11,8 +11,6 @@
 #include <tlhelp32.h>
 #include <io.h>
 
-#include "WarThunderFeed.hpp"
-
 #include <curl/curl.h>
 
 #include <vector>
@@ -49,7 +47,7 @@ constexpr DWORD kMatchPollMs = 250;
 constexpr int kMatchStatusEvery = 2; /* polls */
 constexpr DWORD kMatchRetryMs = 1000; /* it can hang briefly while loading */
 constexpr DWORD kMatchIdleMs = 5000;
-constexpr int kMatchGoneAfter = 10; /* failed polls */
+constexpr int kMatchQuickRetries = 10;
 constexpr size_t kMatchReplyLimit = 4 * 1024 * 1024;
 
 size_t AppendReply(char *data, size_t size, size_t count, void *param)
@@ -123,6 +121,23 @@ std::wstring ProcessImage(DWORD pid)
 		CloseHandle(snapshot);
 	}
 	return name;
+}
+
+/* War Thunder's process id, or 0. Looks at the process list only. */
+uint32_t FindWarThunder()
+{
+	uint32_t pid = 0;
+	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	if (snapshot == INVALID_HANDLE_VALUE)
+		return 0;
+	PROCESSENTRY32W entry = {};
+	entry.dwSize = sizeof(entry);
+	for (BOOL ok = Process32FirstW(snapshot, &entry); ok && !pid; ok = Process32NextW(snapshot, &entry)) {
+		if (_wcsicmp(entry.szExeFile, L"aces.exe") == 0)
+			pid = entry.th32ProcessID;
+	}
+	CloseHandle(snapshot);
+	return pid;
 }
 
 /* The program's own name from its exe file ("Google Chrome"). */
@@ -379,8 +394,10 @@ void RecordingFocusLog::watchMatches()
 	std::string reply, mission, map;
 	DWORD wait = 0;
 	int poll = 0;
-	int failures = kMatchGoneAfter;
+	int failures = kMatchQuickRetries;
 	bool found = false;
+	uint64_t lastAnswer = 0;
+	matchGap.restart();
 
 	while (WaitForSingleObject((HANDLE)stopEvent, wait) == WAIT_TIMEOUT) {
 		std::vector<WarThunderFeed::Event> events;
@@ -407,10 +424,39 @@ void RecordingFocusLog::watchMatches()
 		} else {
 			feed.disconnected();
 			poll = 0;
-			if (failures < kMatchGoneAfter && ++failures == kMatchGoneAfter)
-				feed.closed(events);
-			wait = failures < kMatchGoneAfter ? kMatchRetryMs : kMatchIdleMs;
+			if (failures < kMatchQuickRetries)
+				failures++;
+			wait = failures < kMatchQuickRetries ? kMatchRetryMs : kMatchIdleMs;
 		}
+
+		bool wasLost = matchGap.isLost();
+		switch (matchGap.update(ok, ns, FindWarThunder)) {
+		case WarThunderGapTracker::Change::Lost:
+			feed.lost();
+			events.push_back({"feed_lost",
+					  lastAnswer ? "last answer " + FormatClock(lastAnswer) : "no answer yet"});
+			blog(LOG_INFO, "[tab-out log] War Thunder is running but not sharing match events (%s)",
+			     events.back().text.c_str());
+			break;
+		case WarThunderGapTracker::Change::Warn:
+			blog(LOG_WARNING, "[tab-out log] still no match events from War Thunder, telling the user");
+			if (onMatchFeedLost)
+				onMatchFeedLost();
+			break;
+		case WarThunderGapTracker::Change::Back:
+			events.insert(events.begin(), WarThunderFeed::Event{"feed_back", {}});
+			blog(LOG_INFO, "[tab-out log] War Thunder is sharing match events again");
+			break;
+		case WarThunderGapTracker::Change::Closed:
+			feed.closed(events);
+			if (wasLost)
+				events.push_back({"game_closed", {}});
+			break;
+		case WarThunderGapTracker::Change::None:
+			break;
+		}
+		if (ok)
+			lastAnswer = ns;
 		if (events.empty())
 			continue;
 

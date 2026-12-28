@@ -7,6 +7,9 @@
     While War Thunder runs, its kill feed and match starts/ends go to
     "<video name>.warthunder.tsv" the same way. They come from the status page
     the game itself serves to this PC; nothing else on that page is logged.
+    If the page goes silent while the game runs, the gap is marked: "feed_lost"
+    when it stops, then "feed_back" or "game_closed". Lines that share
+    feed_back's time happened during the gap and were only received then.
 
     Watches from outside only: it asks Windows which window is in front
     (nothing is loaded into other processes) and looks up the process name
@@ -18,9 +21,11 @@
 #include <obs.hpp>
 
 #include "FocusTimeline.hpp"
+#include "WarThunderFeed.hpp"
 
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -39,6 +44,10 @@ public:
 	void start(obs_output_t *output);
 	/* Safe to call when not running. Must run before the output goes away. */
 	void stop();
+
+	/* Called from another thread when War Thunder runs but has stopped
+	 * sharing match events. Set before start(). */
+	std::function<void()> onMatchFeedLost;
 
 	/* Both are ignored when not running. path: the saved clip, or empty if
 	 * the save didn't finish. */
@@ -78,6 +87,7 @@ private:
 	/* Asks War Thunder for match events. On its own so that a slow reply
 	 * can't delay the watcher. */
 	std::thread matchWatcher;
+	WarThunderGapTracker matchGap; /* match thread only, while it runs */
 
 	/* Looks up names and writes the files. */
 	std::thread worker;

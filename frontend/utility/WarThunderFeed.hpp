@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -33,12 +34,17 @@ public:
 	 * counts lines from the start again. */
 	void disconnected() { resync = true; }
 
-	/* It has been gone for too long to be a loading screen. */
+	/* The game still runs but stopped answering for a while. Whether the
+	 * match goes on is unknown until it answers again. */
+	void lost() { lapsed = true; }
+
+	/* The game was closed. */
 	void closed(std::vector<Event> &events)
 	{
 		if (inMatch)
 			events.push_back({"match_end", {}});
 		inMatch = false;
+		lapsed = false;
 	}
 
 	/* Takes the replies of /mission.json and /map_info.json. Returns false
@@ -56,9 +62,10 @@ public:
 		std::string state = text(mission, "status");
 		bool decided = state == "success" || state == "fail";
 
-		if (now && !inMatch) {
-			/* Already going when first seen: its start was missed. */
-			events.push_back({known ? "match_start" : "match_running", {}});
+		if (now && (!inMatch || lapsed)) {
+			/* Already going when first seen, or seen again after a
+			 * gap: its start was missed. */
+			events.push_back({known && !lapsed ? "match_start" : "match_running", {}});
 			undecidedSeen = false;
 		}
 		/* The last match's result lingers too, so only a result that
@@ -74,6 +81,7 @@ public:
 
 		inMatch = now;
 		known = true;
+		lapsed = false;
 		return true;
 	}
 
@@ -119,6 +127,7 @@ public:
 private:
 	bool known = false;
 	bool inMatch = false;
+	bool lapsed = false;
 	bool undecidedSeen = false;
 	bool synced = false;
 	bool resync = true;
@@ -181,4 +190,95 @@ private:
 		}
 		return nlohmann::json::parse(reply, nullptr, false);
 	}
+};
+
+/* Tells a game that was closed from one that runs but stopped answering, which
+ * leaves a gap in the match log. */
+class WarThunderGapTracker {
+public:
+	enum class Change {
+		None,
+		Lost,   /* runs, but hasn't answered for a while */
+		Warn,   /* still so, and it's worth telling the user */
+		Back,   /* answers again after Lost */
+		Closed, /* the game is gone */
+	};
+
+	/* Returns the game's process id, or 0 if it isn't running. */
+	using FindGame = std::function<uint32_t()>;
+
+	static constexpr uint64_t kSecond = 1000000000ULL;
+	static constexpr uint64_t kLostAfter = 10 * kSecond; /* longer than a loading hang */
+	static constexpr uint64_t kWarnAfter = 60 * kSecond;
+	static constexpr uint64_t kWarnGap = 600 * kSecond;
+
+	/* A new recording. Remembers which game process has answered before. */
+	void restart()
+	{
+		uint32_t pid = answeredPid;
+		*this = WarThunderGapTracker();
+		answeredPid = pid;
+	}
+
+	bool isLost() const { return lostPid != 0; }
+
+	Change update(bool answered, uint64_t ns, const FindGame &findGame)
+	{
+		if (answered) {
+			if (!connected)
+				answeredPid = findGame();
+			bool wasLost = isLost();
+			connected = true;
+			gone = false;
+			warned = false;
+			lostPid = 0;
+			return wasLost ? Change::Back : Change::None;
+		}
+
+		if (connected || !failing) {
+			connected = false;
+			failing = true;
+			failingSince = ns;
+		}
+		if (ns - failingSince < kLostAfter)
+			return Change::None;
+
+		uint32_t pid = findGame();
+		if (!pid || (lostPid && pid != lostPid)) {
+			/* a game started later gets the full time to answer */
+			failingSince = ns;
+			lostPid = 0;
+			warned = false;
+			bool first = !gone;
+			gone = !pid;
+			return first ? Change::Closed : Change::None;
+		}
+		gone = false;
+
+		if (!lostPid) {
+			lostPid = pid;
+			return Change::Lost;
+		}
+		/* The page can stay silent from launch until the first match, so
+		 * silence only counts as a fault once this game has answered. */
+		if (!warned && pid == answeredPid && ns - failingSince >= kWarnAfter &&
+		    (!warnedOnce || ns - lastWarning >= kWarnGap)) {
+			warned = true;
+			warnedOnce = true;
+			lastWarning = ns;
+			return Change::Warn;
+		}
+		return Change::None;
+	}
+
+private:
+	bool connected = false;
+	bool failing = false;
+	bool gone = false;
+	bool warned = false;
+	bool warnedOnce = false;
+	uint64_t failingSince = 0;
+	uint64_t lastWarning = 0;
+	uint32_t answeredPid = 0;
+	uint32_t lostPid = 0;
 };

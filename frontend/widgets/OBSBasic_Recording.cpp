@@ -296,8 +296,18 @@ void OBSBasic::RecordingStart()
 		recordingHealth->recordingStarted(outputHandler->fileOutput);
 
 	if (outputHandler) {
-		if (!recordingFocusLog)
+		if (!recordingFocusLog) {
 			recordingFocusLog = std::make_shared<RecordingFocusLog>();
+			recordingFocusLog->onMatchFeedLost = [this]() {
+				QMetaObject::invokeMethod(
+					this,
+					[this]() {
+						SysTrayNotify(QTStr("Basic.RecordingHealth.MatchFeedLost"),
+							      QSystemTrayIcon::Warning);
+					},
+					Qt::QueuedConnection);
+			};
+		}
 		recordingFocusLog->start(outputHandler->fileOutput);
 	}
 
